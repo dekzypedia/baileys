@@ -218,10 +218,14 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 				buffer()
 				try {
 					const result = await work(...args)
-					// If this is the only buffer, flush after a small delay
-					if (bufferCount === 1) {
-						setTimeout(() => {
-							if (isBuffering && bufferCount === 1) {
+					// If this is the only buffer, flush after a small delay. Reuse the
+					// debounced timer, so a burst of buffered calls does not leave one
+					// un-cancellable timer per call behind
+					if (bufferCount === 1 && !flushPendingTimeout) {
+						flushPendingTimeout = setTimeout(() => {
+							flushPendingTimeout = null
+							// 0 means every buffered call has finished, 1 that this one just did
+							if (isBuffering && bufferCount <= 1) {
 								flush()
 							}
 						}, 100) // Small delay to allow nested buffers
@@ -232,11 +236,9 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 					throw error
 				} finally {
 					bufferCount = Math.max(0, bufferCount - 1)
-					if (bufferCount === 0) {
-						// Only schedule ONE timeout, not 10,000
-						if (!flushPendingTimeout) {
-							flushPendingTimeout = setTimeout(flush, 100)
-						}
+					// Only schedule ONE timeout, not 10,000
+					if (bufferCount === 0 && !flushPendingTimeout) {
+						flushPendingTimeout = setTimeout(flush, 100)
 					}
 				}
 			}

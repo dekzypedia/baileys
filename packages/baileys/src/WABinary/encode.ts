@@ -2,36 +2,121 @@ import * as constants from './constants'
 import { type FullJid, jidDecode } from './jid-utils'
 import type { BinaryNode, BinaryNodeCodingOptions } from './types'
 
+/**
+ * Growable byte sink for the encoder.
+ *
+ * The encoder used to push every byte into a `number[]`. A JS number array
+ * stores each byte as a tagged value, so a 5 MB media stanza needed tens of MB
+ * of heap before the final `Buffer.from`. A `Uint8Array` that doubles stores
+ * one byte per byte, and `set()` copies Buffer content in one call.
+ */
+class ByteWriter {
+	private buf: Uint8Array
+	private len = 0
+
+	constructor(initialCapacity = 1024) {
+		this.buf = new Uint8Array(initialCapacity)
+	}
+
+	private ensure(extra: number) {
+		const need = this.len + extra
+		if (need <= this.buf.length) {
+			return
+		}
+
+		let capacity = this.buf.length * 2 || 1024
+		while (capacity < need) {
+			capacity *= 2
+		}
+
+		const next = new Uint8Array(capacity)
+		next.set(this.buf.subarray(0, this.len))
+		this.buf = next
+	}
+
+	pushByte(value: number) {
+		this.ensure(1)
+		this.buf[this.len++] = value & 0xff
+	}
+
+	pushBytes(bytes: Uint8Array | Buffer | number[]) {
+		const { length } = bytes
+		if (!length) {
+			return
+		}
+
+		this.ensure(length)
+		if (typeof (bytes as number[])[0] === 'number' && !(bytes instanceof Uint8Array)) {
+			const source = bytes as number[]
+			const { buf } = this
+			let index = this.len
+			for (let i = 0; i < length; i++) {
+				buf[index++] = source[i]! & 0xff
+			}
+		} else {
+			this.buf.set(bytes as Uint8Array, this.len)
+		}
+
+		this.len += length
+	}
+
+	pushInt(value: number, n: number, littleEndian = false) {
+		this.ensure(n)
+		const { buf } = this
+		for (let i = 0; i < n; i++) {
+			const curShift = littleEndian ? i : n - 1 - i
+			buf[this.len + i] = (value >> (curShift * 8)) & 0xff
+		}
+
+		this.len += n
+	}
+
+	reset() {
+		this.len = 0
+		// a large stanza must not keep its scratch buffer alive for the socket's lifetime
+		if (this.buf.length > SMALL_STANZA_CAPACITY) {
+			this.buf = new Uint8Array(SMALL_STANZA_CAPACITY)
+		}
+	}
+
+	finish(): Buffer {
+		// one copy of the exact size: the doubling buffer is dropped right after
+		return Buffer.from(this.buf.subarray(0, this.len))
+	}
+}
+
+/** big enough for the small stanzas that dominate traffic, small enough to grow cheaply */
+const SMALL_STANZA_CAPACITY = 512
+
+/** encoding is synchronous, so one scratch writer serves every call without allocation */
+const scratch = new ByteWriter(SMALL_STANZA_CAPACITY)
+
 export const encodeBinaryNode = (
 	node: BinaryNode,
 	opts: Pick<BinaryNodeCodingOptions, 'TAGS' | 'TOKEN_MAP'> = constants,
 	buffer: number[] = [0]
 ): Buffer => {
-	const encoded = encodeBinaryNodeInner(node, opts, buffer)
-	return Buffer.from(encoded)
+	scratch.reset()
+	if (buffer.length) {
+		scratch.pushBytes(buffer)
+	}
+
+	encodeBinaryNodeInner(node, opts, scratch)
+	return scratch.finish()
 }
 
 const encodeBinaryNodeInner = (
 	{ tag, attrs, content }: BinaryNode,
 	opts: Pick<BinaryNodeCodingOptions, 'TAGS' | 'TOKEN_MAP'>,
-	buffer: number[]
-): number[] => {
+	writer: ByteWriter
+): ByteWriter => {
 	const { TAGS, TOKEN_MAP } = opts
 
-	const pushByte = (value: number) => buffer.push(value & 0xff)
+	const pushByte = (value: number) => writer.pushByte(value)
 
-	const pushInt = (value: number, n: number, littleEndian = false) => {
-		for (let i = 0; i < n; i++) {
-			const curShift = littleEndian ? i : n - 1 - i
-			buffer.push((value >> (curShift * 8)) & 0xff)
-		}
-	}
+	const pushInt = (value: number, n: number, littleEndian = false) => writer.pushInt(value, n, littleEndian)
 
-	const pushBytes = (bytes: Uint8Array | Buffer | number[]) => {
-		for (const b of bytes) {
-			buffer.push(b)
-		}
-	}
+	const pushBytes = (bytes: Uint8Array | Buffer | number[]) => writer.pushBytes(bytes)
 
 	const pushInt16 = (value: number) => {
 		pushBytes([(value >> 8) & 0xff, value & 0xff])
@@ -241,12 +326,19 @@ const encodeBinaryNodeInner = (
 		writeByteLength(content.length)
 		pushBytes(content)
 	} else if (Array.isArray(content)) {
-		const validContent = content.filter(
-			item => item && (item.tag || Buffer.isBuffer(item) || item instanceof Uint8Array || typeof item === 'string')
-		)
-		writeListStart(validContent.length)
-		for (const item of validContent) {
-			encodeBinaryNodeInner(item, opts, buffer)
+		// count first instead of `filter`, so a wide child list is not copied
+		let validCount = 0
+		for (const item of content) {
+			if (item && (item.tag || Buffer.isBuffer(item) || item instanceof Uint8Array || typeof item === 'string')) {
+				validCount++
+			}
+		}
+
+		writeListStart(validCount)
+		for (const item of content) {
+			if (item && (item.tag || Buffer.isBuffer(item) || item instanceof Uint8Array || typeof item === 'string')) {
+				encodeBinaryNodeInner(item, opts, writer)
+			}
 		}
 	} else if (typeof content === 'undefined') {
 		// do nothing
@@ -254,5 +346,5 @@ const encodeBinaryNodeInner = (
 		throw new Error(`invalid children for header "${tag}": ${content} (${typeof content})`)
 	}
 
-	return buffer
+	return writer
 }
