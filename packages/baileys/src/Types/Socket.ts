@@ -200,7 +200,6 @@ export type SocketConfig = {
 	 */
 	recentMessageCache?: RecentMessageCacheOptions
 
-
 	/**
 	 * Returns if a jid should be ignored,
 	 * no event for that jid will be triggered.

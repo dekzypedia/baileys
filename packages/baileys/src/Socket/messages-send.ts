@@ -53,6 +53,7 @@ import {
 	toNumber,
 	unixTimestampSeconds
 } from '../Utils'
+import { type AIRichTagCardOptions, buildAIRichTagCardMessage } from '../Utils/ai-rich-tag-card.js'
 import {
 	buildGroupHistoryReportingNode,
 	buildPollAddOptionLists,
@@ -70,7 +71,6 @@ import {
 	toGroupHistoryWebMessageInfo
 } from '../Utils/group-history'
 import { getBizNodeForMessage } from '../Utils/interactive-messages'
-import { type AIRichTagCardOptions, buildAIRichTagCardMessage } from '../Utils/ai-rich-tag-card.js'
 import { getUrlInfo } from '../Utils/link-preview'
 import { makeKeyedMutex, makeMutex } from '../Utils/make-mutex'
 import { encryptedStream } from '../Utils/messages-media'
