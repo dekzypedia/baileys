@@ -98,12 +98,28 @@ jobs:
 
       - name: Publish in NPM (as `@dekzypedia/baileys`)
         working-directory: packages/baileys
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           # Drop any inherited token so npm uses the GitHub OIDC exchange.
           unset NODE_AUTH_TOKEN
           if [ -n "$NPM_CONFIG_USERCONFIG" ]; then
             sed -i '/_authToken/d' "$NPM_CONFIG_USERCONFIG"
           fi
+          tag="${{ steps.dist_tag.outputs.tag }}"
           # verbose logs the `oidc` lines, which say why the token exchange
           # was skipped: no id token, or a rejected exchange.
-          npm publish --access public --provenance --loglevel verbose --tag ${{ steps.dist_tag.outputs.tag }}
+          #
+          # Trusted publishing is tried first. The registry still refuses repos
+          # that use immutable OIDC subject claims (npm/cli#9969), so a rejected
+          # exchange falls back to a granular token, scoped to this package.
+          if npm publish --access public --provenance --loglevel verbose --tag "$tag"; then
+            exit 0
+          fi
+          echo "::warning::The OIDC publish failed. Retrying with the NPM_TOKEN secret."
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error::OIDC was refused and no NPM_TOKEN secret is set. Add a granular token with publish access to @dekzypedia/baileys." >&2
+            exit 1
+          fi
+          npm config set "//registry.npmjs.org/:_authToken" "$NPM_TOKEN" --location user
+          npm publish --access public --provenance --tag "$tag"
