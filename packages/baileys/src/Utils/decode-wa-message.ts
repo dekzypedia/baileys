@@ -262,12 +262,16 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 
 	const pushname = stanza?.attrs?.notify
 
+	// A one-to-one stanza carries the sender username in `username`; only an
+	// outgoing one carries the peer username in `peer_recipient_username`.
+	// On `fromMe` the `username` attribute is our own account, so skip it.
+	const peerRecipientUsername = stanza.attrs.peer_recipient_username || stanza.attrs.recipient_username
+	const senderUsername = fromMe ? undefined : stanza.attrs.username
+
 	const key: WAMessageKey = {
 		remoteJid: chatId,
 		remoteJidAlt: !isJidGroup(chatId) && !isJidBroadcast(chatId) ? addressingContext.senderAlt : undefined,
-		remoteJidUsername: !isJidGroup(chatId)
-			? stanza.attrs.peer_recipient_username || stanza.attrs.recipient_username
-			: undefined,
+		remoteJidUsername: !isJidGroup(chatId) ? senderUsername || peerRecipientUsername : undefined,
 		fromMe,
 		id: msgId,
 		participant,
