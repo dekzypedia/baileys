@@ -1,0 +1,216 @@
+import { LRUCache } from 'lru-cache'
+import type { SignalKeyStoreWithTransaction } from '../Types'
+import type { ILogger } from '../Utils/logger'
+import { jidDecode } from '../WABinary'
+
+const MAX_USERNAME_MAPPING_ENTRIES = 20_000
+const USERNAME_MAPPING_NAMESPACE = 'username-mapping'
+const USERNAME_MAPPING_TTL = 3 * 24 * 60 * 60 * 1000
+
+/** A username and the LID user it belongs to. */
+export type UsernameMapping = { lid: string; username: string }
+
+const normalizeUsername = (value: unknown): string | null => {
+	if (typeof value !== 'string') return null
+	const username = value.startsWith('@') ? value.slice(1) : value
+	const trimmed = username.trim()
+	return trimmed.length ? trimmed : null
+}
+
+const lidUserFromJid = (jid: unknown): string | null => {
+	if (typeof jid !== 'string') return null
+	const decoded = jidDecode(jid)
+	if (!decoded || (decoded.server !== 'lid' && decoded.server !== 'hosted.lid')) return null
+	return decoded.user || null
+}
+
+/**
+ * Username to LID mapping, stored in the session key store.
+ *
+ * WhatsApp keeps this in `lid_display_name`, keyed by LID. Both directions are
+ * stored so a username can be resolved to a LID and back without a USync
+ * round trip. The reverse index is rebuilt on rename and on LID moves.
+ */
+export class UsernameMappingStore {
+	private readonly mappingCache = new LRUCache<string, string>({
+		max: MAX_USERNAME_MAPPING_ENTRIES,
+		ttl: USERNAME_MAPPING_TTL,
+		ttlAutopurge: true,
+		updateAgeOnGet: true
+	})
+	private readonly keys: SignalKeyStoreWithTransaction
+	private readonly logger: ILogger
+
+	constructor(keys: SignalKeyStoreWithTransaction, logger: ILogger) {
+		this.keys = keys
+		this.logger = logger
+	}
+
+	async storeUsernameMappings(pairs: UsernameMapping[]): Promise<void> {
+		if (!Array.isArray(pairs) || pairs.length === 0) return
+
+		const normalized = new Map<string, string>()
+		for (const pair of pairs) {
+			const lidUser = lidUserFromJid(pair?.lid)
+			const username = normalizeUsername(pair?.username)
+			if (!lidUser || !username) continue
+			normalized.set(lidUser, username)
+		}
+
+		if (normalized.size === 0) return
+
+		const lidKeys = [...normalized.keys()].map(lidUser => `lid:${lidUser}`)
+		const usernameKeys = [...new Set([...normalized.values()].map(username => `username:${username.toLowerCase()}`))]
+		const lookupKeys = [...new Set([...lidKeys, ...usernameKeys])]
+		const cacheMisses = lookupKeys.filter(key => this.mappingCache.get(key) === undefined)
+
+		let stored: { [id: string]: string } = {}
+		if (cacheMisses.length > 0) {
+			stored = (await this.keys.get(USERNAME_MAPPING_NAMESPACE, cacheMisses)) || {}
+		}
+
+		const getValue = (key: string) => this.mappingCache.get(key) ?? stored[key]
+
+		const updates: { [id: string]: string | null } = {}
+		for (const [lidUser, username] of normalized) {
+			const lowerUsername = username.toLowerCase()
+			const lidKey = `lid:${lidUser}`
+			const usernameKey = `username:${lowerUsername}`
+			const existingUsername = getValue(lidKey)
+			const existingLidUser = getValue(usernameKey)
+
+			if (typeof existingUsername === 'string' && existingUsername.toLowerCase() !== lowerUsername) {
+				updates[`username:${existingUsername.toLowerCase()}`] = null
+			}
+
+			if (typeof existingLidUser === 'string' && existingLidUser !== lidUser) {
+				updates[`lid:${existingLidUser}`] = null
+			}
+
+			if (existingUsername === username && existingLidUser === lidUser) continue
+
+			updates[lidKey] = username
+			updates[usernameKey] = lidUser
+		}
+
+		if (Object.keys(updates).length === 0) return
+
+		await this.keys.set({ [USERNAME_MAPPING_NAMESPACE]: updates })
+		for (const [key, value] of Object.entries(updates)) {
+			if (value === null) {
+				this.mappingCache.delete(key)
+			} else {
+				this.mappingCache.set(key, value)
+			}
+		}
+
+		this.logger.trace({ count: normalized.size }, 'stored username mappings')
+	}
+
+	async getLIDsForUsernames(usernames: string[]): Promise<UsernameMapping[] | null> {
+		if (!Array.isArray(usernames) || usernames.length === 0) return null
+
+		const requested = new Map<string, string>()
+		for (const value of usernames) {
+			const username = normalizeUsername(value)
+			if (!username) continue
+			const lowerUsername = username.toLowerCase()
+			if (!requested.has(lowerUsername)) requested.set(lowerUsername, username)
+		}
+
+		if (requested.size === 0) return null
+
+		const lookupKeys = [...requested.keys()].map(username => `username:${username}`)
+		const cacheMisses = lookupKeys.filter(key => this.mappingCache.get(key) === undefined)
+
+		let stored: { [id: string]: string } = {}
+		if (cacheMisses.length > 0) {
+			stored = (await this.keys.get(USERNAME_MAPPING_NAMESPACE, cacheMisses)) || {}
+		}
+
+		const results: UsernameMapping[] = []
+		for (const [lowerUsername, username] of requested) {
+			const key = `username:${lowerUsername}`
+			const lidUser = this.mappingCache.get(key) ?? stored[key]
+			if (typeof lidUser !== 'string') continue
+			this.mappingCache.set(key, lidUser)
+			results.push({ lid: `${lidUser}@lid`, username })
+		}
+
+		return results.length > 0 ? results : null
+	}
+
+	async getLIDForUsername(username: string): Promise<string | null> {
+		const results = await this.getLIDsForUsernames([username])
+		return results?.[0]?.lid || null
+	}
+
+	async getUsernamesForLIDs(lids: string[]): Promise<UsernameMapping[] | null> {
+		if (!Array.isArray(lids) || lids.length === 0) return null
+
+		const requested = new Set<string>()
+		for (const value of lids) {
+			const lidUser = lidUserFromJid(value)
+			if (lidUser) requested.add(lidUser)
+		}
+
+		if (requested.size === 0) return null
+
+		const lookupKeys = [...requested].map(lidUser => `lid:${lidUser}`)
+		const cacheMisses = lookupKeys.filter(key => this.mappingCache.get(key) === undefined)
+
+		let stored: { [id: string]: string } = {}
+		if (cacheMisses.length > 0) {
+			stored = (await this.keys.get(USERNAME_MAPPING_NAMESPACE, cacheMisses)) || {}
+		}
+
+		const results: UsernameMapping[] = []
+		for (const lidUser of requested) {
+			const key = `lid:${lidUser}`
+			const username = this.mappingCache.get(key) ?? stored[key]
+			if (typeof username !== 'string') continue
+			this.mappingCache.set(key, username)
+			this.mappingCache.set(`username:${username.toLowerCase()}`, lidUser)
+			results.push({ lid: `${lidUser}@lid`, username })
+		}
+
+		return results.length > 0 ? results : null
+	}
+
+	async getUsernameForLID(lid: string): Promise<string | null> {
+		const results = await this.getUsernamesForLIDs([lid])
+		return results?.[0]?.username || null
+	}
+
+	async removeUsernameMappings(lids: string[]): Promise<void> {
+		if (!Array.isArray(lids) || lids.length === 0) return
+
+		const lidUsers = [...new Set(lids.map(lidUserFromJid).filter((lidUser): lidUser is string => !!lidUser))]
+		if (lidUsers.length === 0) return
+
+		const lookupKeys = lidUsers.map(lidUser => `lid:${lidUser}`)
+		const cacheMisses = lookupKeys.filter(key => this.mappingCache.get(key) === undefined)
+
+		let stored: { [id: string]: string } = {}
+		if (cacheMisses.length > 0) {
+			stored = (await this.keys.get(USERNAME_MAPPING_NAMESPACE, cacheMisses)) || {}
+		}
+
+		const updates: { [id: string]: string | null } = {}
+		for (const lidUser of lidUsers) {
+			const key = `lid:${lidUser}`
+			const username = this.mappingCache.get(key) ?? stored[key]
+			updates[key] = null
+			if (typeof username === 'string') {
+				updates[`username:${username.toLowerCase()}`] = null
+			}
+		}
+
+		await this.keys.set({ [USERNAME_MAPPING_NAMESPACE]: updates })
+		for (const key of Object.keys(updates)) this.mappingCache.delete(key)
+	}
+
+	close(): void {
+		this.mappingCache.clear()
+	}
+}

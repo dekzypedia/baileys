@@ -1158,6 +1158,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 
+		// a message key names the peer, so it is a free username-LID pair
+		const usernamePairs: Array<{ lid: string; username: string }> = []
+		const addUsernamePair = (username: string | null | undefined, jids: Array<string | null | undefined>) => {
+			const lid = jids.find(jid => !!jid && isLidUser(jid))
+			if (username && lid) usernamePairs.push({ lid, username })
+		}
+
+		addUsernamePair(msg.key.participantUsername, [msg.key.participant, msg.key.participantAlt])
+		addUsernamePair(msg.key.remoteJidUsername, [msg.key.remoteJid, msg.key.remoteJidAlt])
+		for (const pair of usernamePairs) ev.emit('username-mapping.update', pair)
+
 		const historyMsg = getHistoryMsg(msg.message!)
 		const shouldProcessHistoryMsg = historyMsg
 			? shouldSyncHistoryMessage(historyMsg) &&
@@ -1412,6 +1423,18 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }])
 		} catch (error) {
 			logger.warn({ lid, pn, error }, 'Failed to store LID-PN mapping')
+		}
+	})
+
+	ev.on('username-mapping.update', async ({ lid, username }) => {
+		try {
+			if (username) {
+				await signalRepository.usernameMapping.storeUsernameMappings([{ lid, username }])
+			} else {
+				await signalRepository.usernameMapping.removeUsernameMappings([lid])
+			}
+		} catch (error) {
+			logger.warn({ lid, username, error }, 'Failed to store username mapping')
 		}
 	})
 

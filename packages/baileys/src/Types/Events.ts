@@ -52,6 +52,8 @@ export type BaileysEventMap = {
 	/** update the given chats */
 	'chats.update': ChatUpdate[]
 	'lid-mapping.update': LIDMapping
+	/** username and LID learned from a message, a contact sync or a USync result; `username: null` removes the mapping */
+	'username-mapping.update': { lid: string; username: string | null }
 	/** delete chats with given ID */
 	'chats.delete': string[]
 	/** presence of contact in a chat updated */

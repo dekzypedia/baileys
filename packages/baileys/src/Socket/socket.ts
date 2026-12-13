@@ -62,6 +62,7 @@ import {
 	getAllBinaryNodeChildren,
 	getBinaryNodeChild,
 	getBinaryNodeChildren,
+	isHostedLidUser,
 	isLidUser,
 	jidDecode,
 	jidEncode,
@@ -550,6 +551,60 @@ export const makeSocket = (config: SocketConfig) => {
 	// add transaction capability
 	const keys = addTransactionCapability(authState.keys, logger, transactionOpts)
 	const signalRepository = makeSignalRepository({ creds, keys }, logger, pnFromLIDUSync)
+
+	/**
+	 * Resolve a username to its LID. The stored mapping comes first; a USync
+	 * contact query fills the gap and is stored for the next call.
+	 */
+	const getLIDForUsername = async (username: string): Promise<string | null> => {
+		const value = typeof username === 'string' ? username.replace(/^@/, '').trim() : ''
+		if (!value) return null
+
+		const cached = await signalRepository.usernameMapping.getLIDForUsername(value)
+		if (cached) return cached
+
+		const usyncQuery = new USyncQuery().withContactProtocol().withUser(new USyncUser().withUsername(value))
+		const results = await executeUSyncQuery(usyncQuery)
+		const found = results?.list.filter(entry => !!entry.id && !!entry.contact) ?? []
+		if (found.length === 0) return null
+
+		const jid = found[0]!.id
+		if (isLidUser(jid) || isHostedLidUser(jid)) {
+			try {
+				await signalRepository.usernameMapping.storeUsernameMappings([{ lid: jid, username: value }])
+			} catch (error) {
+				logger.warn({ error }, 'failed to store username mapping')
+			}
+		}
+
+		return jid
+	}
+
+	/**
+	 * Resolve a LID to its username, with the same cache-then-USync fallback.
+	 */
+	const getUsernameForLID = async (lid: string): Promise<string | null> => {
+		if (typeof lid !== 'string' || (!isLidUser(lid) && !isHostedLidUser(lid))) {
+			return null
+		}
+
+		const cached = await signalRepository.usernameMapping.getUsernameForLID(lid)
+		if (cached) return cached
+
+		const usyncQuery = new USyncQuery().withUsernameProtocol().withUser(new USyncUser().withId(lid))
+		const results = await executeUSyncQuery(usyncQuery)
+		const hit = results?.list.find(entry => typeof entry.username === 'string' && !!entry.username)
+		const username = typeof hit?.username === 'string' ? hit.username : null
+		if (!username) return null
+
+		try {
+			await signalRepository.usernameMapping.storeUsernameMappings([{ lid, username }])
+		} catch (error) {
+			logger.warn({ error }, 'failed to store username mapping')
+		}
+
+		return username
+	}
 
 	let lastDateRecv: Date | undefined
 	let epoch = 1
@@ -1885,6 +1940,8 @@ export const makeSocket = (config: SocketConfig) => {
 		sendWAMBuffer,
 		executeUSyncQuery,
 		onWhatsApp,
+		getLIDForUsername,
+		getUsernameForLID,
 		fetchAccountReachoutTimelock,
 		fetchNewChatMessageCap
 	}
