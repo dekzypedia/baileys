@@ -72,14 +72,16 @@ jobs:
       - name: Pin workspace deps for publish
         working-directory: packages/baileys
         run: |
+          # The workspace dependency keys are the same as the npm package names,
+          # so take (package, version) and pin the matching dependency entry.
           pin() {
-            local field="$1" pkg="$2" version="$3"
+            local pkg="$1" version="$2"
             if ! npm view "${pkg}@${version}" version >/dev/null 2>&1; then
               echo "::error::${pkg}@${version} is not published on npm. Publish it first." >&2
               exit 1
             fi
-            npx json -I -f package.json -e "this.dependencies['${field}']='^${version}'"
-            echo "Pinned ${field} -> ^${version}"
+            npx json -I -f package.json -e "this.dependencies['${pkg}']='^${version}'"
+            echo "Pinned ${pkg} -> ^${version}"
           }
           pin baileys-core "$(node -p "require('../core/package.json').version")"
           pin protococktail "$(node -p "require('../proto/package.json').version")"
