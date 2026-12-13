@@ -1,0 +1,46 @@
+name: Promote dist-tag
+
+# Moves a dist-tag to an already published version, so `npm install` without a
+# version can pick it up. Publishing itself stays in publish-release.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version to point the dist-tag at
+        required: true
+      tag:
+        description: Dist-tag to move
+        required: true
+        default: latest
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+
+      - name: Point the dist-tag at the version
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error::The NPM_TOKEN secret is not set." >&2
+            exit 1
+          fi
+          if ! npm view "@dekzypedia/baileys@${{ inputs.version }}" version >/dev/null 2>&1; then
+            echo "::error::@dekzypedia/baileys@${{ inputs.version }} is not on npm." >&2
+            exit 1
+          fi
+          npm config set "//registry.npmjs.org/:_authToken" "$NPM_TOKEN" --location user
+          npm dist-tag add "@dekzypedia/baileys@${{ inputs.version }}" "${{ inputs.tag }}"
+          npm dist-tag ls @dekzypedia/baileys
