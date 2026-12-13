@@ -88,14 +88,6 @@ jobs:
           pin protococktail "$(node -p "require('../proto/package.json').version")"
           pin libsignal "$(node -p "require('../libsignal/package.json').version")"
 
-      - name: Check the OIDC environment
-        run: |
-          echo "node: $(node --version) npm: $(npm --version)"
-          echo "registry: $(npm config get registry)"
-          echo "id-token url: ${ACTIONS_ID_TOKEN_REQUEST_URL:+set}"
-          echo "id-token token: ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+set}"
-          echo "NODE_AUTH_TOKEN: ${NODE_AUTH_TOKEN:+set}"
-
       - name: Publish in NPM (as `@dekzypedia/baileys`)
         working-directory: packages/baileys
         env:
@@ -107,13 +99,10 @@ jobs:
             sed -i '/_authToken/d' "$NPM_CONFIG_USERCONFIG"
           fi
           tag="${{ steps.dist_tag.outputs.tag }}"
-          # verbose logs the `oidc` lines, which say why the token exchange
-          # was skipped: no id token, or a rejected exchange.
-          #
           # Trusted publishing is tried first. The registry still refuses repos
           # that use immutable OIDC subject claims (npm/cli#9969), so a rejected
           # exchange falls back to a granular token, scoped to this package.
-          if npm publish --access public --provenance --loglevel verbose --tag "$tag"; then
+          if npm publish --access public --provenance --tag "$tag"; then
             exit 0
           fi
           echo "::warning::The OIDC publish failed. Retrying with the NPM_TOKEN secret."
