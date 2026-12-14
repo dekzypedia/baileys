@@ -46,4 +46,4 @@ jobs:
           workflow and need a manual merge locally with \`bash packages/baileys/scripts/sync-upstream.sh\`.
 
           Run \`pnpm lint\` and \`pnpm test\` before merging." \
-            || echo "A sync PR is already open"
+            || echo "::warning::Could not open the PR (GitHub Actions may be blocked from creating pull requests in this repo, or one is already open). Open it from https://github.com/${{ github.repository }}/compare/master...chore/sync-upstream"
