@@ -53,9 +53,15 @@ jobs:
           rm sync.log
 
       - name: Create Pull Request
+        id: pr
         if: steps.sync.outputs.changed == 'true'
+        # GitHub Actions is blocked from creating pull requests in the fork, so a
+        # failed PR must not fail the job: the branch is pushed either way and the
+        # step below shows the compare link.
+        continue-on-error: true
         uses: peter-evans/create-pull-request@v8
         with:
+          token: ${{ secrets.PERSONAL_TOKEN || github.token }}
           commit-message: 'docs: sync the API reference from packages/baileys and packages/voip'
           title: 'docs: sync the API reference'
           branch: 'docs/sync-api-reference'
@@ -69,3 +75,8 @@ jobs:
             docs/scripts/*-reference-source.json
           body: |
             Automated: the generated API reference in `docs/` is out of date with `packages/baileys` or `packages/voip`.
+
+      - name: Report the pull request
+        if: steps.pr.outcome == 'failure'
+        run: |
+          echo "::warning::Could not open the PR (GitHub Actions is blocked from creating pull requests, or one is already open). The branch is pushed. Open the PR from https://github.com/${{ github.repository }}/compare/${{ github.ref_name }}...docs/sync-api-reference"
