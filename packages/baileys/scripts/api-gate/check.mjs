@@ -128,10 +128,15 @@ const workspaceVersion = name => {
 	}
 }
 
+// Where npm puts a package inside a project. The name comes from the tarball, so a fork
+// published under a scope (`@scope/baileys`) lands in `node_modules/@scope/baileys`.
+const installPath = (projectDir, pkgName) => join(projectDir, 'node_modules', ...pkgName.split('/'))
+
 // Install a tarball the way a consumer would (registry deps, no lifecycle scripts) into its own
 // project dir. @types/node and @types/ws are pinned to the workspace versions on both sides so
 // the type check compares baileys' own declarations, not drift in ambient types.
 const installTarball = (tgz, projectDir, localDeps = []) => {
+	const pkgName = tarReadJson(tgz, 'package.json').name
 	rmSync(projectDir, { recursive: true, force: true })
 	mkdirSync(projectDir, { recursive: true })
 	writeFileSync(
@@ -157,9 +162,12 @@ const installTarball = (tgz, projectDir, localDeps = []) => {
 		],
 		{ cwd: projectDir }
 	)
-	// ESM entry that resolves `baileys` exactly like a consumer's `import ... from 'baileys'`
-	writeFileSync(join(projectDir, 'root-entry.mjs'), "export * from 'baileys'\nexport { default } from 'baileys'\n")
-	return join(projectDir, 'node_modules', 'baileys')
+	// ESM entry that resolves the package exactly like a consumer's `import ... from '<name>'`
+	writeFileSync(
+		join(projectDir, 'root-entry.mjs'),
+		`export * from '${pkgName}'\nexport { default } from '${pkgName}'\n`
+	)
+	return installPath(projectDir, pkgName)
 }
 
 const globToRegExp = glob => new RegExp(`^${glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`)
@@ -215,7 +223,7 @@ const prepareBaseline = (localDeps = []) => {
 		`${tgz}:${statSync(tgz).size}`,
 		...localDeps.map(f => `${basename(f)}:${createHash('sha256').update(readFileSync(f)).digest('hex')}`)
 	].join('\n')
-	let pkgDir = join(projectDir, 'node_modules', 'baileys')
+	let pkgDir = installPath(projectDir, tarReadJson(tgz, 'package.json').name)
 	if (!existsSync(stamp) || readFileSync(stamp, 'utf8') !== stampValue || !existsSync(pkgDir)) {
 		log(`  installing baseline into ${projectDir}`)
 		pkgDir = installTarball(tgz, projectDir, localDeps)
@@ -286,7 +294,7 @@ const prepareCandidate = () => {
 	}
 
 	const projectDir = join(dir, 'project')
-	const pkgDir = join(projectDir, 'node_modules', 'baileys')
+	const pkgDir = installPath(projectDir, tarReadJson(tgz, 'package.json').name)
 	// the file-list and manifest checks read the tarball directly
 	if (['runtime', 'socket', 'types'].some(c => only.has(c))) {
 		log(`  installing candidate into ${projectDir}`)

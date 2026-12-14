@@ -10,9 +10,13 @@ on:
   push:
     branches: [master]
     paths: [packages/proto/package.json]
+  workflow_dispatch:
 
+# GITHUB_TOKEN is the fallback so the job stays green when PERSONAL_TOKEN is not configured.
+# A tag pushed with GITHUB_TOKEN starts no workflows, so proto-release.yml has to be run by hand
+# in that case -- the step says so in its log.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: tag-proto
@@ -23,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      GH_TOKEN: ${{ secrets.PERSONAL_TOKEN }}
+      GH_TOKEN: ${{ secrets.PERSONAL_TOKEN || github.token }}
       REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +38,9 @@ jobs:
           tag="protococktail@$version"
           if gh api "repos/$REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
             echo "$tag already exists."; exit 0
+          fi
+          if [ -z "${{ secrets.PERSONAL_TOKEN }}" ]; then
+            echo "::warning::PERSONAL_TOKEN is not set, tagging with GITHUB_TOKEN. The tag will not start proto-release.yml; run it by hand."
           fi
           gh api "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
           echo "Tagged $tag on $GITHUB_SHA."

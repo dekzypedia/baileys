@@ -40,7 +40,8 @@ if ! git "${git_identity[@]}" merge --no-ff --no-commit "$UPSTREAM_SHA"; then
 	mapfile -t CONFLICTS < <(git diff --name-only --diff-filter=U)
 	for file in "${CONFLICTS[@]}"; do
 		case "$file" in
-			README.md | CHANGELOG.md | LICENSE | .editorconfig | .github/README.md | docs/*)
+			README.md | CHANGELOG.md | LICENSE | .editorconfig | .github/README.md | docs/* | \
+				.github/workflows/publish-release.yml | .github/workflows/e2e.yml)
 				# fork-owned docs: keep ours, upstream's wording would drop fork docs
 				git checkout --ours -- "$file"
 				git add -- "$file"

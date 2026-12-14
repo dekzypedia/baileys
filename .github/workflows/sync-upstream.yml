@@ -26,14 +26,9 @@ jobs:
         with:
           node-version: 20.x
 
-      - name: Enable Corepack and Set Yarn Version
-        run: |
-          corepack enable
-          corepack prepare yarn@4.x --activate
-
       - name: Merge latest WhiskeySockets/Baileys
         id: sync
-        run: bash scripts/sync-upstream.sh
+        run: bash packages/baileys/scripts/sync-upstream.sh
 
       - name: Push branch and open PR
         if: steps.sync.outputs.synced == 'true'
@@ -47,8 +42,8 @@ jobs:
             --title "chore: sync with upstream Baileys" \
             --body "Automated merge of \`WhiskeySockets/Baileys@master\` into this fork.
 
-          Docs and license conflicts keep the fork version; source conflicts abort the
-          workflow and need a manual merge locally with \`bash scripts/sync-upstream.sh\`.
+          Docs, license and fork-owned CI conflicts keep the fork version; source conflicts abort the
+          workflow and need a manual merge locally with \`bash packages/baileys/scripts/sync-upstream.sh\`.
 
-          Run \`yarn lint\` and \`yarn test\` before merging." \
+          Run \`pnpm lint\` and \`pnpm test\` before merging." \
             || echo "A sync PR is already open"

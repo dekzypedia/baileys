@@ -8,8 +8,17 @@
 // 3. Type-check it once and map every diagnostic back to the line (= check) it came from.
 //    `Exclude<keyof Old, keyof New>` probes are evaluated with the checker directly.
 
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative } from 'node:path'
+
+// The `node_modules` a package was installed into. A scoped package sits two levels down
+// (`node_modules/@scope/baileys`), so walking up until the folder is named `node_modules` keeps
+// dependency resolution and @types lookup working for both layouts.
+const nodeModulesOf = pkgDir => {
+	let dir = dirname(pkgDir)
+	while (dirname(dir) !== dir && basename(dir) !== 'node_modules') dir = dirname(dir)
+	return basename(dir) === 'node_modules' ? dir : join(pkgDir, '..')
+}
 
 const IDENT = /^[A-Za-z_$][\w$]*$/
 
@@ -78,7 +87,7 @@ export const stripNonPublic = ({ ts, pkgDir, outDir }) => {
 
 	walk(pkgDir)
 	// the stripped copy resolves its dependencies from the original install
-	symlinkSync(join(pkgDir, '..'), join(outDir, 'node_modules'), 'dir')
+	symlinkSync(nodeModulesOf(pkgDir), join(outDir, 'node_modules'), 'dir')
 	return removed
 }
 
@@ -98,6 +107,8 @@ export const checkTypes = ({ ts, baselinePkgDir, candidatePkgDir, baselineDtsMod
 	const strippedOld = join(workDir, 'types-dts', 'baseline')
 	stripNonPublic({ ts, pkgDir: candidatePkgDir, outDir: strippedNew })
 	stripNonPublic({ ts, pkgDir: baselinePkgDir, outDir: strippedOld })
+	// `baileys` / `baileys-old` are aliases for the consumer file only, so the candidate's real
+	// package name does not matter here.
 	symlinkSync(strippedNew, join(projectDir, 'node_modules', 'baileys'), 'dir')
 	symlinkSync(strippedOld, join(projectDir, 'node_modules', 'baileys-old'), 'dir')
 
@@ -109,7 +120,7 @@ export const checkTypes = ({ ts, baselinePkgDir, candidatePkgDir, baselineDtsMod
 		skipLibCheck: true,
 		noEmit: true,
 		types: ['node'],
-		typeRoots: [join(candidatePkgDir, '..', '@types')]
+		typeRoots: [join(nodeModulesOf(candidatePkgDir), '@types')]
 	}
 
 	// ---- 1. enumerate the baseline surface --------------------------------------------------
@@ -375,7 +386,9 @@ export const checkTypes = ({ ts, baselinePkgDir, candidatePkgDir, baselineDtsMod
 			continue
 		}
 
-		const detail = msgs.join('\n').split('\n').slice(0, 12).join('\n')
+		// deep generic chains end with the actual cause (the member that was added or removed),
+		// so keep enough lines for it to show up in the report
+		const detail = msgs.join('\n').split('\n').slice(0, 30).join('\n')
 		let { severity, kind } = check
 		if (
 			kind.startsWith('type-') ||

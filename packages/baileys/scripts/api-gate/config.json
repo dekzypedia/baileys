@@ -984,6 +984,18 @@
 			"id": "lib/Utils/app-state.js:applyAppStatePage",
 			"message": "The types of .syncAction\\.value. are incompatible",
 			"reason": "protococktail 3.x: baileys@7.1.1 resolves protococktail 2.1029496320.0 (the 2.1057… builds are deprecated), so its proto types differ from the 3.x schema (WAUrlInfo, WAMessage and sync action values carry proto types)"
+		},
+		{
+			"check": "types",
+			"id": "*",
+			"message": "username-mapping",
+			"reason": "fork minor: the username -> LID store adds keys to SignalDataTypeMap and BaileysEventMap. Additive, but a generic signature keyed by those maps is not assignable from the smaller map, so every signature that mentions one is reported"
+		},
+		{
+			"check": "types",
+			"id": "*",
+			"message": "usernameMapping",
+			"reason": "fork minor: the username -> LID store adds SignalRepositoryWithLIDStore.usernameMapping. Additive; a repository typed by the smaller interface is reported because the new member is missing"
 		}
 	]
 }
