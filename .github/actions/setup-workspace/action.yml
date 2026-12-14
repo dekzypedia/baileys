@@ -94,11 +94,11 @@ runs:
           echo "Bridge untouched; using the published prebuilt."
         fi
 
-    - uses: pnpm/action-setup@v4
+    - uses: pnpm/action-setup@v5
       with:
         version: ${{ inputs.pnpm-version }}
 
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v5
       with:
         node-version: ${{ inputs.node-version }}
         cache: 'pnpm'
@@ -120,7 +120,7 @@ runs:
     - name: Cache Binaryen
       if: steps.detect.outputs.changed == 'true'
       id: cache-binaryen
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: /tmp/binaryen-version_129
         key: binaryen-129-x86_64-linux
@@ -146,7 +146,7 @@ runs:
 
     - name: Cache cargo registry + target
       if: steps.detect.outputs.changed == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           ~/.cargo/registry

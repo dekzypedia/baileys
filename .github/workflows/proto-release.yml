@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -98,16 +98,18 @@ jobs:
         working-directory: packages/proto
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
           # The commit the gate checked, even if the branch moved since.
           ref: ${{ github.sha }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24.x
           registry-url: 'https://registry.npmjs.org'
+          # No pnpm install in this job; skip the automatic pnpm cache.
+          package-manager-cache: false
 
       - name: Upgrade npm to a version that supports Trusted Publishers
         run: npm install -g npm@11

@@ -29,7 +29,7 @@ jobs:
         working-directory: packages/core
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
@@ -43,11 +43,11 @@ jobs:
             exit 1
           fi
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 10.28.2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24.x
           cache: 'pnpm'
@@ -70,7 +70,7 @@ jobs:
       # pinned upstream release — cached across runs, checksum-verified on a miss.
       - name: Cache Binaryen
         id: cache-binaryen
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /tmp/binaryen-version_${{ env.BINARYEN_VERSION }}
           key: binaryen-${{ env.BINARYEN_VERSION }}-x86_64-linux
@@ -88,7 +88,7 @@ jobs:
         run: echo "/tmp/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo registry + target
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry

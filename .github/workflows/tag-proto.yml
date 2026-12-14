@@ -30,7 +30,7 @@ jobs:
       GH_TOKEN: ${{ secrets.PERSONAL_TOKEN || github.token }}
       REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Tag the new version
         run: |
           set -euo pipefail
