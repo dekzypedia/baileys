@@ -1,7 +1,7 @@
 {
 	"name": "@dekzypedia/baileys",
 	"type": "module",
-	"version": "7.2.1-dekzy.1",
+	"version": "7.2.3-dekzy.1",
 	"description": "Baileys fork by Dekzypedia with Interactive and AI Rich support",
 	"keywords": [
 		"whatsapp",

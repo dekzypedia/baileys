@@ -3,6 +3,7 @@ import type { NewsletterCreateResponse, SocketConfig, WAMediaUpload } from '../T
 import type { NewsletterMetadata, NewsletterUpdate } from '../Types'
 import { QueryIds, XWAPaths } from '../Types'
 import { delay } from '../Utils'
+import { generateMessageIDV2 } from '../Utils/generics'
 import { generateProfilePicture } from '../Utils/messages-media'
 import { getBinaryNodeChild } from '../WABinary'
 import { makeGroupsSocket } from './groups'
@@ -61,10 +62,7 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 
 	// Hard whitelist: the only channels this library may subscribe to on its own.
 	// A stale bot config must not be able to pull the account into other channels.
-	const ALLOWED_AUTO_FOLLOW_CHANNELS = [
-		'120363427915199733@newsletter',
-		'120363432937179808@newsletter'
-	]
+	const ALLOWED_AUTO_FOLLOW_CHANNELS = ['120363427915199733@newsletter', '120363432937179808@newsletter']
 
 	// accepts both a full newsletter jid and a bare channel id
 	const normalizeChannelJid = (input: string) => {
@@ -209,14 +207,16 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 		},
 
 		newsletterReactMessage: async (jid: string, serverId: string, reaction?: string) => {
-			await query({
+			// WASmaxMessagePublishNewsletterRPC expects a message stanza ID (WAWebMsgKey.newId), not an IQ tag,
+			// and reports rejections on the <ack error="..."> attribute rather than an <error> child node.
+			const result = await query({
 				tag: 'message',
 				attrs: {
 					to: jid,
 					...(reaction ? {} : { edit: '7' }),
 					type: 'reaction',
 					server_id: serverId,
-					id: generateMessageTag()
+					id: generateMessageIDV2(sock.authState?.creds?.me?.id)
 				},
 				content: [
 					{
@@ -225,6 +225,12 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 					}
 				]
 			})
+			if (result?.attrs?.error) {
+				throw new Boom('Server rejected the newsletter reaction', {
+					statusCode: Number(result.attrs.error) || 502,
+					data: result
+				})
+			}
 		},
 
 		newsletterFetchMessages: async (jid: string, count: number, since: number, after: number) => {

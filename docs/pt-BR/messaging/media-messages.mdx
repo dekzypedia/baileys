@@ -168,6 +168,20 @@ await sock.sendMessage(
 )
 ```
 
+#### Figurinha com som
+
+Passe `sound` para enviar uma figurinha que toca áudio. O som deve ser Ogg Opus ou MP4/M4A, com no máximo 1 MB e 30 segundos. O Baileys rejeita qualquer outro arquivo antes do upload. Canais, status e bots não aceitam figurinhas com som.
+
+```typescript
+await sock.sendMessage(
+    jid,
+    {
+        sticker: fs.readFileSync('Media/sticker.webp'),
+        sound: { url: './Media/sound.ogg' }
+    }
+)
+```
+
 ### Áudio
 
 Converta com `ffmpeg` antes de enviar:
@@ -206,6 +220,20 @@ await sock.sendMessage(
         viewOnce: true,
         caption: 'hello word'
     }
+)
+```
+
+## Tempo limite de upload
+
+O Baileys tenta cada host de upload do WhatsApp, um por vez, até que um aceite o arquivo. No Node.js, um upload que passa 60 segundos sem atividade de rede é abandonado e o Baileys tenta o próximo host. Um upload grande que ainda está avançando não é interrompido. Se todos os hosts falharem, o `sendMessage` lança `Media upload failed on all hosts`.
+
+Defina `mediaUploadTimeoutMs` nas opções do `sendMessage` para mudar o limite, ou `0` para desativá-lo. Em runtimes que não são Node.js, o valor é o tempo total permitido para cada upload, e não há padrão.
+
+```typescript
+await sock.sendMessage(
+    jid,
+    { video: { url: './Media/long-video.mp4' } },
+    { mediaUploadTimeoutMs: 120_000 }
 )
 ```
 

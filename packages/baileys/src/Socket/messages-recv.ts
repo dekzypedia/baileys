@@ -70,6 +70,7 @@ import {
 } from '../Utils/group-history'
 import { getBizNodeForMessage } from '../Utils/interactive-messages'
 import { makeLockManager } from '../Utils/lock-manager'
+import type { RetryReason } from '../Utils/message-retry-manager'
 import { makeOfflineNodeProcessor, type MessageType } from '../Utils/offline-node-processor'
 import { buildAckStanza } from '../Utils/stanza-ack'
 import {
@@ -94,6 +95,7 @@ import {
 	isHostedLidUser,
 	isHostedPnUser,
 	isJidGroup,
+	isJidMetaAI,
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
@@ -130,6 +132,22 @@ const ENFORCEMENT_TYPE_VALUES = new Set<string>(Object.values(ReachoutTimelockEn
 
 function isValidEnforcementType(value: string | undefined): value is ReachoutTimelockEnforcementType {
 	return typeof value === 'string' && ENFORCEMENT_TYPE_VALUES.has(value)
+}
+
+/**
+ * Placeholder resend locks are shared by every socket that uses the same cache, so a socket that
+ * closes can't clear an entry that a replacement socket writes to a cache the caller passed to both.
+ */
+const placeholderResendLocksByCache = new WeakMap<object, ReturnType<typeof makeLockManager>>()
+const getPlaceholderResendLocks = (cache: object | undefined) => {
+	if (!cache) return makeLockManager()
+	let locks = placeholderResendLocksByCache.get(cache)
+	if (!locks) {
+		locks = makeLockManager()
+		placeholderResendLocksByCache.set(cache, locks)
+	}
+
+	return locks
 }
 
 export const makeMessagesRecvSocket = (config: SocketConfig) => {
@@ -203,7 +221,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			throw new Boom('group history bundle expired', { statusCode: 410 })
 		}
 
-		const history = await downloadGroupHistoryBundle(bundle, { host: getMediaHost(), options: config.options })
+		const history = await downloadGroupHistoryBundle(bundle, {
+			host: getMediaHost(),
+			options: config.options,
+			...(config.fetchAgent ? { agent: config.fetchAgent } : {})
+		})
 		const messages = processGroupHistoryBundle(message, history, { meId, meLid })
 		// imported messages skip processMessage, so their secrets (poll votes, edits, ...) are stored here
 		messageSecretStore.rememberMessages(messages)
@@ -333,7 +355,35 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	 * issue the placeholder resend. The lock collapses the get + set into
 	 * one critical section per id.
 	 */
-	const placeholderResendLocks = makeLockManager()
+	const placeholderResendLocks = getPlaceholderResendLocks(placeholderResendCache)
+	/**
+	 * ids whose resend request is still in its delay, each with the token of the request that owns it.
+	 * A decrypted message removes its id to cancel the request; a newer request replaces the token.
+	 */
+	const pendingPlaceholderResends = new Map<string, symbol>()
+
+	const EXCLUDED_PLACEHOLDER_UNAVAILABLE_TYPES = new Set([
+		'sender_drop',
+		'bot_unavailable_fanout',
+		'hosted_unavailable_fanout',
+		'view_once_unavailable_fanout',
+		'view_once'
+	])
+
+	const isExcludedPlaceholderNode = (node: BinaryNode): boolean => {
+		const unavailableNode = getBinaryNodeChild(node, 'unavailable')
+		if (!unavailableNode) return false
+		const unavailableType = unavailableNode.attrs?.type
+		return (
+			(!!unavailableType && EXCLUDED_PLACEHOLDER_UNAVAILABLE_TYPES.has(unavailableType)) ||
+			unavailableNode.attrs?.hosted === 'true'
+		)
+	}
+
+	const isPlaceholderTooOld = (timestamp: WAMessage['messageTimestamp']): boolean => {
+		const ts = toNumber(timestamp)
+		return ts > 0 && unixTimestampSeconds() - ts > PLACEHOLDER_MAX_AGE_SECONDS
+	}
 
 	const incrementRetryAndGet = async (msgId: string, participant: string): Promise<number> => {
 		return retryLocks.withLock(retryLockRef(msgId, participant), async () => {
@@ -348,21 +398,25 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	const attemptRetryRequest = async (
 		node: BinaryNode,
 		statusSessionMode?: ReturnType<NonNullable<SocketConfig['getStatusSessionMode']>>,
-		statusKind?: WAMessage['statusKind']
-	): Promise<void> => {
+		statusKind?: WAMessage['statusKind'],
+		retryReason?: RetryReason
+	): Promise<boolean> => {
 		try {
 			if (!ws.isOpen) {
 				logger.debug({ node }, 'Connection closed, skipping retry')
-				return
+				return false
 			}
 
 			const encNode = getBinaryNodeChild(node, 'enc')
-			await sendRetryRequest(node, !encNode, statusSessionMode, statusKind)
+			const sent = await sendRetryReceipt(node, !encNode, statusSessionMode, statusKind, retryReason)
 			if (retryRequestDelayMs) {
 				await delay(retryRequestDelayMs)
 			}
+
+			return sent
 		} catch (err) {
 			logger.error({ err }, 'Failed to send retry')
+			return false
 		}
 	}
 
@@ -409,6 +463,21 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		return sendPeerDataOperationMessage(pdoMessage)
 	}
 
+	/**
+	 * Cancels a pending placeholder resend at once: the request checks its marker before it asks the phone.
+	 * The cache entry is cleared in the background, after any cache write in progress, and is left alone
+	 * if a newer request took it.
+	 */
+	const cancelPlaceholderResend = (msgId: string) => {
+		pendingPlaceholderResends.delete(msgId)
+		placeholderResendLocks
+			.withLock({ namespace: 'placeholder-resend', id: msgId }, async () => {
+				if (pendingPlaceholderResends.has(msgId)) return
+				await placeholderResendCache.del(msgId)
+			})
+			.catch(error => logger.warn({ error, msgId }, 'failed to clear placeholder resend cache'))
+	}
+
 	const requestPlaceholderResend = async (
 		messageKey: WAMessageKey,
 		msgData?: Partial<WAMessage>
@@ -428,15 +497,33 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		const resendId = messageKey.id
+		const attemptToken = Symbol(resendId)
+		// only release our own marker: a cancelled request must not clear or act on a newer one
+		const releaseAttempt = () => {
+			if (pendingPlaceholderResends.get(resendId) === attemptToken) {
+				pendingPlaceholderResends.delete(resendId)
+			}
+		}
+
+		// mark before the first cache read, so a message that arrives while it is pending still cancels
+		// this request. Don't replace the marker of a request that is already in flight.
+		const markedEarly = !pendingPlaceholderResends.has(resendId)
+		if (markedEarly) {
+			pendingPlaceholderResends.set(resendId, attemptToken)
+		}
 
 		// Stage 9: collapse the previous `get → set` cache-dedupe into one
 		// per-id critical section so two concurrent callers can't both
 		// observe an empty cache and both fire the resend.
-		const alreadyHandled = await placeholderResendLocks.withLock(
-			{ namespace: 'placeholder-resend', id: resendId },
-			async () => {
+		const alreadyHandled = await placeholderResendLocks
+			.withLock({ namespace: 'placeholder-resend', id: resendId }, async () => {
 				if (await placeholderResendCache.get(resendId)) {
 					logger.debug({ messageKey }, 'already requested resend')
+					return true
+				}
+
+				if (markedEarly && pendingPlaceholderResends.get(resendId) !== attemptToken) {
+					logger.debug({ messageKey }, 'message received while resend requested')
 					return true
 				}
 
@@ -444,37 +531,64 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// metadata (LID details, timestamps, etc.) that the phone may omit
 				const cachedMetadata = msgData?.key ? { ...msgData, key: { ...msgData.key } } : msgData
 				if (cachedMetadata?.key) {
-					// Match normal delivery without changing the device-qualified
-					// key sent to the phone or mutating the caller's metadata.
+					// Match normal delivery without mutating the caller's metadata.
 					cleanMessage({ key: cachedMetadata.key }, authState.creds.me!.id, authState.creds.me!.lid || '')
 				}
 
+				// mark first, so a message that arrives while the cache write is pending still cancels this request
+				// (cancellation clears the marker at once, and clears the cache entry under this lock afterwards)
+				pendingPlaceholderResends.set(resendId, attemptToken)
 				await placeholderResendCache.set(resendId, cachedMetadata || true)
 				return false
-			}
-		)
-		if (alreadyHandled) return
+			})
+			.catch(error => {
+				releaseAttempt()
+				throw error
+			})
+		if (alreadyHandled) {
+			releaseAttempt()
+			return
+		}
 
-		await delay(2000)
+		const ownsAttempt = () => pendingPlaceholderResends.get(resendId) === attemptToken
+		let shouldSend = false
+		try {
+			await delay(2000)
+			// keep the marker through the cache read, so a message arriving during it still cancels this request
+			shouldSend = ownsAttempt() && !!(await placeholderResendCache.get(resendId)) && ownsAttempt()
+		} finally {
+			releaseAttempt()
+		}
 
-		if (!(await placeholderResendCache.get(resendId))) {
+		if (!shouldSend) {
 			logger.debug({ messageKey }, 'message received while resend requested')
 			return 'RESOLVED'
 		}
 
+		// WA Web names the author by user, never by device, and leaves them out of our own messages
+		// (WAWebMsgProcessingApiUtils, WAWebProtobufMsgKeyUtils.msgKeyToProtobuf)
+		const { remoteJid, fromMe, participant } = messageKey
+		const phoneKey: WAMessageKey = { remoteJid, fromMe, id: resendId, participant }
+		cleanMessage({ key: phoneKey }, authState.creds.me.id, authState.creds.me.lid || '')
+		if (fromMe || !participant) delete phoneKey.participant
+
 		const pdoMessage = {
 			placeholderMessageResendRequest: [
 				{
-					messageKey
+					messageKey: phoneKey
 				}
 			],
 			peerDataOperationRequestType: proto.Message.PeerDataOperationRequestType.PLACEHOLDER_MESSAGE_RESEND
 		}
 
 		setTimeout(async () => {
-			if (await placeholderResendCache.get(resendId)) {
-				logger.debug({ messageKey }, 'PDO message without response after 8 seconds. Phone possibly offline')
-				await placeholderResendCache.del(resendId)
+			try {
+				if (await placeholderResendCache.get(resendId)) {
+					logger.debug({ messageKey }, 'PDO message without response after 8 seconds. Phone possibly offline')
+					await placeholderResendCache.del(resendId)
+				}
+			} catch (error) {
+				logger.warn({ error, msgId: resendId }, 'failed to clear placeholder resend cache')
 			}
 		}, 8_000)
 
@@ -860,12 +974,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		await query(stanza)
 	}
 
-	const sendRetryRequest = async (
+	/** Resolves to false when the retry limit was reached and no receipt was sent. */
+	const sendRetryReceipt = async (
 		node: BinaryNode,
-		forceIncludeKeys = false,
-		statusSessionMode = config.getStatusSessionMode?.(),
-		decodedStatusKind?: WAMessage['statusKind']
-	) => {
+		forceIncludeKeys: boolean,
+		statusSessionMode: ReturnType<NonNullable<SocketConfig['getStatusSessionMode']>> | undefined,
+		decodedStatusKind?: WAMessage['statusKind'],
+		retryReason?: RetryReason
+	): Promise<boolean> => {
 		const { fullMessage, author: sessionJid } = decodeMessageNode(
 			node,
 			authState.creds.me!.id,
@@ -875,47 +991,46 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		const { key: msgKey } = fullMessage
 		const msgId = msgKey.id!
 
+		// `String(undefined)` would yield the literal `'undefined'`, collapsing every
+		// participant-less stanza into one cache + lock bucket and breaking the
+		// per-(msgId, participant) isolation the retry counter relies on. Fall back to
+		// remoteJid, then to the stanza-level `from` attribute, which are always present.
+		const retryParticipant = msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from!
+		const key = `${msgId}:${retryParticipant}`
+
+		// An exhausted counter is kept until it expires. Clearing it would let the next
+		// delivery of the same message start a new round of retries.
+		let retryCount: number
 		if (messageRetryManager) {
-			// M12 fold: atomic check-and-increment. `tryIncrement` reads the
-			// counter and increments it in a single sync block, so a parallel
-			// invocation for the same msgId cannot both pass the limit check.
-			const attempt = messageRetryManager.tryIncrement(msgId)
+			const attempt = await retryLocks.withLock(retryLockRef(msgId, retryParticipant), async () => {
+				// the durable count outlives the in-memory one, e.g. across a reconnect
+				messageRetryManager.restoreRetryCount(msgId, (await msgRetryCache.get<number>(key)) ?? 0)
+				const result = messageRetryManager.tryIncrement(msgId)
+				if (result.proceed) {
+					await msgRetryCache.set(key, result.count)
+				}
+
+				return result
+			})
 			if (!attempt.proceed) {
-				logger.debug({ msgId, count: attempt.count }, 'reached retry limit with new retry manager, clearing')
+				logger.debug({ msgId, count: attempt.count }, 'reached retry limit with new retry manager')
 				messageRetryManager.markRetryFailed(msgId)
-				return
+				return false
 			}
 
-			// Derive a stable participant once. `String(undefined)` would
-			// yield the literal `'undefined'`, collapsing every
-			// participant-less stanza into one cache + lock bucket and
-			// breaking the per-(msgId, participant) isolation the retry
-			// counter relies on. Fall back to remoteJid, then to the
-			// stanza-level `from` attribute, which are always present.
-			const retryParticipant = msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from!
-
-			// Mirror the retry count to the durable cache via the shared lock.
-			await retryLocks.withLock(retryLockRef(msgId, retryParticipant), async () => {
-				const key = `${msgId}:${retryParticipant}`
-				await msgRetryCache.set(key, attempt.count)
-			})
+			retryCount = attempt.count
 		} else {
-			// Same stable-fallback rationale as the retry-manager branch above.
-			const retryParticipant = msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from!
-
 			// Fallback to old system — atomic increment via the shared lock so
 			// `sendRetryRequest` and `updateSendMessageAgainCount` (which both
 			// touch `msgRetryCache`) cannot lose increments to each other.
 			const next = await incrementRetryAndGet(msgId, retryParticipant)
 			if (next > maxMsgRetryCount) {
-				logger.debug({ retryCount: next, msgId }, 'reached retry limit, clearing')
-				await msgRetryCache.del(`${msgId}:${retryParticipant}`)
-				return
+				logger.debug({ retryCount: next, msgId }, 'reached retry limit')
+				return false
 			}
-		}
 
-		const key = `${msgId}:${msgKey?.participant ?? msgKey?.remoteJid ?? node.attrs.from}`
-		const retryCount = (await msgRetryCache.get<number>(key)) || 1
+			retryCount = next
+		}
 
 		const { account, signedPreKey, signedIdentityKey: identityKey } = authState.creds
 		const fromJid = node.attrs.from!
@@ -950,7 +1065,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 		}
 
-		if (retryCount <= 2) {
+		if (retryCount === 1 && !isExcludedPlaceholderNode(node) && !isPlaceholderTooOld(fullMessage.messageTimestamp)) {
 			// Use new retry manager for phone requests if available
 			if (messageRetryManager) {
 				// Schedule phone request with delay (like whatsmeow)
@@ -972,7 +1087,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 
 		const deviceIdentity = encodeSignedDeviceIdentity(account!, true)
-		await authState.keys.transaction(async () => {
+		let sent = false
+		const sendWithKeys = authState.keys.transaction(async () => {
 			const receipt: BinaryNode = {
 				tag: 'receipt',
 				attrs: {
@@ -989,8 +1105,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							id: node.attrs.id!,
 							t: node.attrs.t!,
 							v: '1',
-							// ADD ERROR FIELD
-							error: '0'
+							// left out when unknown, like WA Web
+							...(retryReason !== undefined ? { error: retryReason.toString() } : {})
 						}
 					},
 					{
@@ -1032,9 +1148,28 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 
 			await sendNode(receipt)
+			sent = true
 
 			logger.info({ msgAttrs: node.attrs, retryCount }, 'sent retry receipt')
 		}, authState?.creds?.me?.id || 'sendRetryRequest')
+		try {
+			await sendWithKeys
+		} catch (err) {
+			// the keys are committed after the send, so the receipt can be out already
+			if (!sent) throw err
+			logger.error({ err, msgId }, 'sent retry receipt, but failed to save its keys')
+		}
+
+		return true
+	}
+
+	const sendRetryRequest = async (
+		node: BinaryNode,
+		forceIncludeKeys = false,
+		statusSessionMode = config.getStatusSessionMode?.(),
+		decodedStatusKind?: WAMessage['statusKind']
+	) => {
+		await sendRetryReceipt(node, forceIncludeKeys, statusSessionMode, decodedStatusKind)
 	}
 
 	// Mirrors WAWeb/Handle/PreKeyLow.js: skip a re-issued notification with the same stanza id.
@@ -1172,8 +1307,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 				break
 			case 'modify':
-				const oldNumber = getBinaryNodeChildren(child, 'participant').map(p => p.attrs.jid!)
-				msg.messageStubParameters = oldNumber || []
+				msg.messageStubParameters = getBinaryNodeChildren(child, 'participant').map(({ attrs }) =>
+					JSON.stringify({
+						id: attrs.jid,
+						phoneNumber: isLidUser(attrs.jid) && isPnUser(attrs.phone_number) ? attrs.phone_number : undefined,
+						lid: isPnUser(attrs.jid) && isLidUser(attrs.lid) ? attrs.lid : undefined,
+						username: attrs.participant_username || attrs.username || undefined
+					})
+				)
 				msg.messageStubType = WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER
 				break
 			case 'promote':
@@ -1485,6 +1626,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				break
 			case 'link_code_companion_reg':
 				const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg')
+				if (linkCodeCompanionReg?.attrs.stage !== 'primary_hello') break
+
 				const ref = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref'))
 				const primaryIdentityPublicKey = toRequiredBuffer(
 					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub')
@@ -1658,7 +1801,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const willSendMessageAgain = async (id: string, participant: string) => {
 		const key = `${id}:${participant}`
-		const retryCount = (await msgRetryCache.get<number>(key)) || 0
+		const retryCount = (await msgRetryCache.get<number>(key)) ?? 0
 		return retryCount < maxMsgRetryCount
 	}
 
@@ -1739,7 +1882,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					logger.debug({ jid: remoteJid, id }, 'found message in retry cache')
 
 					// Mark retry as successful since we found the message
-					messageRetryManager.markRetrySuccess(id)
+					messageRetryManager.markRetrySuccess(id, remoteJid)
 				}
 			}
 
@@ -1750,7 +1893,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					logger.debug({ jid: remoteJid, id }, 'found message via getMessage')
 					// Also mark as successful if found via getMessage
 					if (messageRetryManager) {
-						messageRetryManager.markRetrySuccess(id)
+						messageRetryManager.markRetrySuccess(id, remoteJid)
 					}
 				}
 			}
@@ -2044,6 +2187,22 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	}
 
 	/**
+	 * Sends the delivery receipt for a decrypted message. A failure never stops the message from being emitted:
+	 * the server redelivers it after a reconnect, but the same ciphertext can't be decrypted twice.
+	 * WA Web doesn't wait for this receipt either (WAWebSendDeliveryReceiptJob).
+	 */
+	const answerDecrypted = async (node: BinaryNode, sendDeliveryReceipt: () => Promise<void>) => {
+		try {
+			await sendDeliveryReceipt()
+		} catch (error) {
+			logger.error({ error, msgId: node.attrs.id }, 'failed to send delivery receipt')
+			if (ws.isOpen) {
+				await sendMessageAck(node).catch(ackErr => logger.error({ ackErr }, 'failed to ack message without receipt'))
+			}
+		}
+	}
+
+	/**
 	 * Meta AI replies (`<enc type="msmsg">`) are not Signal-encrypted: they are
 	 * sealed with a key derived from the `messageSecret` of the message we sent
 	 * the bot (WAWebBotMessageSecret). Without that parent we NACK 495 like WA
@@ -2104,11 +2263,13 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 				msg.message = result.message
 				acked = true
-				await sendReceipt(
-					msg.key.remoteJid!,
-					msg.key.participant!,
-					[msg.key.id!],
-					sendActiveReceipts ? undefined : 'inactive'
+				await answerDecrypted(node, () =>
+					sendReceipt(
+						msg.key.remoteJid!,
+						msg.key.participant!,
+						[msg.key.id!],
+						sendActiveReceipts ? undefined : 'inactive'
+					)
 				)
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
@@ -2119,7 +2280,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			await decryptAndUpsert()
 		} catch (error) {
 			logger.error({ error, msgId: node.attrs.id }, 'error in handling msmsg')
-			if (!acked) {
+			if (!acked && ws.isOpen) {
 				await nack('unhandled-error').catch(ackErr => logger.error({ ackErr }, 'failed to ack msmsg after error'))
 			}
 		}
@@ -2139,7 +2300,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				fullMessage: msg,
 				category,
 				author,
-				decrypt
+				decrypt,
+				getRetryReason
 			} = decryptMessageNode(
 				node,
 				authState.creds.me!.id,
@@ -2212,16 +2374,22 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						return sendMessageAck(node, NACK_REASONS.ParsingError)
 					}
 
-					if (msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
+					const unavailable = getBinaryNodeChild(node, 'unavailable')?.attrs
+					const unavailableType = unavailable?.hosted === 'true' ? 'hosted' : unavailable?.type
+					if (
+						msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT &&
+						(unavailableType === 'sender_drop' || unavailableType === 'hosted')
+					) {
+						// "Restricted chat" keeps the message off linked devices, and the phone never answers a resend for it.
+						// WA Web shows a placeholder without asking, for these and for hosted accounts
+						// (ACP_UNAVAILABLE_FANOUT, HOSTED_UNAVAILABLE_FANOUT), so emit the stub with the reason.
+						msg.messageStubParameters = [NO_MESSAGE_FOUND_ERROR_TEXT, unavailableType]
+						acked = true
+						await sendMessageAck(node)
+					} else if (msg.messageStubParameters?.[0] === NO_MESSAGE_FOUND_ERROR_TEXT) {
 						// Message arrived without encryption (e.g. CTWA ads messages).
 						// Check if this is eligible for placeholder resend (matching WA Web filters).
-						const unavailableNode = getBinaryNodeChild(node, 'unavailable')
-						const unavailableType = unavailableNode?.attrs?.type
-						if (
-							unavailableType === 'bot_unavailable_fanout' ||
-							unavailableType === 'hosted_unavailable_fanout' ||
-							unavailableType === 'view_once_unavailable_fanout'
-						) {
+						if (isExcludedPlaceholderNode(node)) {
 							logger.debug(
 								{ msgId: msg.key.id, unavailableType },
 								'skipping placeholder resend for excluded unavailable type'
@@ -2230,8 +2398,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							return sendMessageAck(node)
 						}
 
-						const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
-						if (messageAge > PLACEHOLDER_MAX_AGE_SECONDS) {
+						if (isPlaceholderTooOld(msg.messageTimestamp)) {
+							const messageAge = unixTimestampSeconds() - toNumber(msg.messageTimestamp)
 							logger.debug({ msgId: msg.key.id, messageAge }, 'skipping placeholder resend for old message')
 							acked = true
 							return sendMessageAck(node)
@@ -2296,22 +2464,29 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						// inside the outer `messageMutex.mutex(...)` (line ~1659) which already
 						// serializes the inbound pipeline, so an extra mutex over the same
 						// critical section gave no additional ordering guarantee.
-						await attemptRetryRequest(node, statusSessionMode, msg.statusKind)
+						const retrySent = await attemptRetryRequest(node, statusSessionMode, msg.statusKind, getRetryReason())
 
 						acked = true
+						// The retry receipt already answers the stanza: WA Web sends nothing after it
+						// (WAWebHandleMsgSendReceipt). Nack only when no receipt went out, so the
+						// server does not keep redelivering the message.
 						// Skip the ack if the socket is no longer open. Without
 						// this guard, `sendMessageAck` would throw a
 						// `Connection Closed` Boom inside the receive pipeline,
 						// surfacing as an unhandled rejection that interrupts
 						// downstream message handling. The server already moved
 						// on; missing an ack on a closed socket is benign.
-						if (ws.isOpen) {
+						if (!retrySent && ws.isOpen) {
 							await sendMessageAck(node, NACK_REASONS.UnhandledError)
 						}
 					}
 				} else {
-					if (messageRetryManager && msg.key.id) {
-						messageRetryManager.cancelPendingPhoneRequest(msg.key.id)
+					if (msg.key.id && category !== 'peer') {
+						messageRetryManager?.cancelPendingPhoneRequest(msg.key.id)
+						if (pendingPlaceholderResends.has(msg.key.id)) {
+							// the message is here, so its delivery never waits for the cache store
+							cancelPlaceholderResend(msg.key.id)
+						}
 					}
 
 					const isNewsletter = isJidNewsletter(msg.key.remoteJid!)
@@ -2325,32 +2500,44 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						} else if (msg.key.fromMe) {
 							// message was sent by us from a different device
 							type = 'sender'
-							// need to specially handle this case
-							if (isLidUser(msg.key.remoteJid!) || isLidUser(msg.key.remoteJidAlt)) {
-								participant = author // TODO: investigate sending receipts to LIDs and not PNs
+							// WA Web (WAWebSendDeliveryReceiptJob): 1:1 sender receipts go to the sending device (author),
+							// with the chat peer as `recipient`
+							const remoteJid = msg.key.remoteJid ?? undefined
+							if (
+								isPnUser(remoteJid) ||
+								isLidUser(remoteJid) ||
+								isHostedPnUser(remoteJid) ||
+								isHostedLidUser(remoteJid)
+							) {
+								participant = author
 							}
 						} else if (!sendActiveReceipts) {
 							type = 'inactive'
 						}
 
 						acked = true
-						await sendReceipt(
-							msg.key.remoteJid!,
-							participant!,
-							[msg.key.id!],
-							type,
-							// WAWebDeliveryReceiptClassUtils: personal and channel statuses, and group statuses flagged
-							// on the stanza; a wrapped post in a plain <message> gets no class
-							msg.statusKind === 'personal' || msg.statusKind === 'channel' || isGroupStatusStanza(node)
-								? 'status'
-								: undefined
+						await answerDecrypted(node, () =>
+							sendReceipt(
+								msg.key.remoteJid!,
+								participant!,
+								[msg.key.id!],
+								type,
+								// WAWebDeliveryReceiptClassUtils: personal and channel statuses, and group statuses flagged
+								// on the stanza; a wrapped post in a plain <message> gets no class
+								msg.statusKind === 'personal' || msg.statusKind === 'channel' || isGroupStatusStanza(node)
+									? 'status'
+									: undefined
+							)
 						)
 
 						// send ack for history message
 						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
 						if (isAnyHistoryMsg) {
 							const jid = jidNormalizedUser(msg.key.remoteJid!)
-							await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync') // TODO: investigate
+							// TODO: investigate
+							await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync').catch(error =>
+								logger.error({ error, msgId: msg.key.id }, 'failed to send history sync receipt')
+							)
 						}
 					} else {
 						acked = true
@@ -2366,7 +2553,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			})
 		} catch (error) {
 			logger.error({ error, node: binaryNodeToString(node) }, 'error in handling message')
-			if (!acked) {
+			if (!acked && ws.isOpen) {
 				await sendMessageAck(node, NACK_REASONS.UnhandledError).catch(ackErr =>
 					logger.error({ ackErr }, 'failed to ack message after error')
 				)
@@ -2417,31 +2604,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					call.isGroup = infoChild.attrs.type === 'group' || !!infoChild.attrs['group-jid']
 					call.groupJid = infoChild.attrs['group-jid']
 					await callOfferCache.set(call.id, call)
-
-					const callerPnUser =
-						call.callerPn && (isPnUser(call.callerPn) || isHostedPnUser(call.callerPn))
-							? jidDecode(call.callerPn)?.user
-							: undefined
-					if (callerPnUser && creatorLidUser) {
-						// Mappings are stored per account, so a hosted device maps through its account LID.
-						// Store and migrate together, like a message envelope does, so a later LID-addressed
-						// message still finds the existing PN session. The migration is idempotent and runs on
-						// every offer, so a failed migration is retried even when the mapping already exists.
-						// It gets the device-qualified caller PN so that device's session is included.
-						const lid = `${creatorLidUser}@lid`
-						const pn = `${callerPnUser}${S_WHATSAPP_NET}`
-						const callerPn = call.callerPn!
-						await lidMigrationLocks
-							.withLock({ namespace: 'lid-migration', id: pn }, async () => {
-								const existingPn = await signalRepository.lidMapping.getPNForLID(lid)
-								if (jidDecode(existingPn ?? undefined)?.user !== callerPnUser) {
-									await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }])
-								}
-
-								await signalRepository.migrateSession(callerPn, lid)
-							})
-							.catch(err => logger.debug({ err }, 'failed to store call caller LID mapping'))
-					}
 				} else {
 					const existingCall = await callOfferCache.get<WACallEvent>(call.id)
 					if (existingCall) {
@@ -2486,7 +2648,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		const isNewsletter = isJidNewsletter(from)
 		const ackKey = from && id ? messageAckKey(from, id) : undefined
 		const pending = ackKey ? pendingMessageAcks.get(ackKey) : undefined
-		const mutation = isNewsletter && (attrs.edit === '3' || attrs.edit === '8')
+		const mutation = isNewsletter && (attrs.edit === '3' || attrs.edit === '7' || attrs.edit === '8')
 		if ((isNewsletter ? !mutation : !attrs.edit) || pending?.mutation) {
 			pending?.finish(ack)
 		}
@@ -2640,14 +2802,20 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		// Fast path: ack and drop ignored JIDs before entering the buffer/queue
 		const from = node.attrs.from
 		let ignoreJid = from
-		if (type === 'receipt' && from) {
+		if ((type === 'receipt' || type === 'message') && from) {
 			const attrs = node.attrs
-			const isLid = attrs.from!.includes('lid')
-			const isNodeFromMe = areJidsSameUser(
-				attrs.participant || attrs.from,
-				isLid ? authState.creds.me?.lid : authState.creds.me?.id
-			)
-			ignoreJid = !isNodeFromMe || isJidGroup(attrs.from) ? attrs.from : attrs.recipient
+			const senderJid = type === 'receipt' ? attrs.participant || from : from
+			const isLid = isLidUser(senderJid) || isHostedLidUser(senderJid)
+			const isNodeFromMe = areJidsSameUser(senderJid, isLid ? authState.creds.me?.lid : authState.creds.me?.id)
+			if (type === 'receipt') {
+				ignoreJid = !isNodeFromMe || isJidGroup(from) ? from : attrs.recipient
+			} else if (isNodeFromMe) {
+				if (attrs.category === 'peer') {
+					ignoreJid = undefined
+				} else if (attrs.recipient && !isJidMetaAI(attrs.recipient)) {
+					ignoreJid = attrs.recipient
+				}
+			}
 		}
 
 		if (ignoreJid && ignoreJid !== S_WHATSAPP_NET && shouldIgnoreJid(ignoreJid)) {
@@ -2765,6 +2933,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	registerSocketEndHandler(() => {
 		newsletterServerIds.clear()
+		// a cache passed in by the caller can outlive this socket, so don't leave entries that block later requests
+		for (const msgId of [...pendingPlaceholderResends.keys()]) {
+			cancelPlaceholderResend(msgId)
+		}
+
 		if (!config.msgRetryCounterCache && msgRetryCache.close) {
 			msgRetryCache.close()
 		}
