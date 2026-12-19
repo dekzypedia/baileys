@@ -63,9 +63,7 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 	// A stale bot config must not be able to pull the account into other channels.
 	const ALLOWED_AUTO_FOLLOW_CHANNELS = [
 		'120363427915199733@newsletter',
-		'120363432937179808@newsletter',
-		'120363404428666001@newsletter',
-		'120363428891369977@newsletter'
+		'120363432937179808@newsletter'
 	]
 
 	// accepts both a full newsletter jid and a bare channel id
