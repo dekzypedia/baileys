@@ -23,3 +23,4 @@ export { makeWASocket }
 export default makeWASocket
 
 export * from './Utils/ai-rich-tag-card.js'
+export * from './Voip/index.js'
