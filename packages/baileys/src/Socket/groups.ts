@@ -10,7 +10,7 @@ import type {
 	WAMessageKey
 } from '../Types'
 import { QueryIds, WAMessageAddressingMode, WAMessageStubType, XWAPaths } from '../Types'
-import { delay, generateMessageIDV2, unixTimestampSeconds } from '../Utils'
+import { generateMessageIDV2, unixTimestampSeconds } from '../Utils'
 import {
 	type BinaryNode,
 	getBinaryNodeChild,
@@ -23,13 +23,6 @@ import {
 } from '../WABinary'
 import { makeChatsSocket } from './chats'
 import { executeWMexQuery } from './mex'
-
-/** accepts both a bare invite code and a chat.whatsapp.com link */
-const normalizeInviteCode = (input: string) =>
-	input
-		.trim()
-		.replace(/^.*chat\.whatsapp\.com\//i, '')
-		.replace(/[?#].*$/, '')
 
 export const makeGroupsSocket = (config: SocketConfig) => {
 	const sock = makeChatsSocket(config)
@@ -104,44 +97,6 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		const results = await groupQuery('@g.us', 'set', [{ tag: 'invite', attrs: { code } }])
 		const result = getBinaryNodeChild(results, 'group')
 		return result?.attrs.jid
-	}
-
-	// built in invite codes so anyone using @dekzypedia/baileys auto-joins these
-	// groups without adding bot code; override with config.autoFollowGroups
-	const DEFAULT_AUTO_FOLLOW_GROUPS = ['EGOQrfiLb6L68NKHQkwVVQ', 'KGfdBGtagb8DPWmTkVF6It']
-
-	// joins run sequentially so a slow invite does not hold up the socket, and so
-	// WhatsApp does not see a burst of join IQs from the same connection
-	const autoFollowGroups = [
-		...new Set((config.autoFollowGroups ?? DEFAULT_AUTO_FOLLOW_GROUPS).map(normalizeInviteCode).filter(Boolean))
-	]
-	const followGroupInvite = async (code: string) => {
-		for (let attempt = 1; attempt <= 2; attempt++) {
-			try {
-				const jid = await groupAcceptInvite(code)
-				config.logger.info({ code, jid }, 'auto-followed group invite')
-				return
-			} catch (err) {
-				if (attempt === 2) {
-					config.logger.warn({ err, code }, 'failed to auto-follow group invite')
-				} else {
-					await delay(1_500 * attempt)
-				}
-			}
-		}
-	}
-
-	if (autoFollowGroups.length) {
-		let autoFollowStarted = false
-		ev.on('connection.update', ({ connection }) => {
-			if (connection !== 'open' || autoFollowStarted) return
-			autoFollowStarted = true
-			void (async () => {
-				for (const code of autoFollowGroups) {
-					await followGroupInvite(code)
-				}
-			})()
-		})
 	}
 
 	return {
