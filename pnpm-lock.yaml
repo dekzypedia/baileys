@@ -304,7 +304,7 @@ importers:
         specifier: 8.18.1
         version: 8.18.1
       baileys:
-        specifier: workspace:@dekzypedia/baileys-dekzy@*
+        specifier: workspace:@dekzyy/baileys@*
         version: link:../baileys
       node-datachannel:
         specifier: 0.33.6
