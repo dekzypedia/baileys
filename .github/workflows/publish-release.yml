@@ -65,8 +65,8 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Publishing with dist-tag: $tag"
 
-      - name: Build @dekzypedia/baileys
-        run: pnpm --filter @dekzypedia/baileys build
+      - name: Build @dekzypedia/baileys-dekzy
+        run: pnpm --filter @dekzypedia/baileys-dekzy build
 
       # npm publish does NOT rewrite the `workspace:` protocol (only pnpm/yarn do), so the
       # published manifest would keep `workspace:^` literally and be uninstallable.
@@ -88,7 +88,7 @@ jobs:
           pin protococktail "$(node -p "require('../proto/package.json').version")"
           pin libsignal "$(node -p "require('../libsignal/package.json').version")"
 
-      - name: Publish in NPM (as `@dekzypedia/baileys`)
+      - name: Publish in NPM (as `@dekzypedia/baileys-dekzy`)
         working-directory: packages/baileys
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -107,7 +107,7 @@ jobs:
           fi
           echo "::warning::The OIDC publish failed. Retrying with the NPM_TOKEN secret."
           if [ -z "$NPM_TOKEN" ]; then
-            echo "::error::OIDC was refused and no NPM_TOKEN secret is set. Add a granular token with publish access to @dekzypedia/baileys." >&2
+            echo "::error::OIDC was refused and no NPM_TOKEN secret is set. Add a granular token with publish access to @dekzypedia/baileys-dekzy." >&2
             exit 1
           fi
           npm config set "//registry.npmjs.org/:_authToken" "$NPM_TOKEN" --location user

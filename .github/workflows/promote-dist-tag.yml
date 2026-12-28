@@ -39,10 +39,10 @@ jobs:
             echo "::error::The NPM_TOKEN secret is not set." >&2
             exit 1
           fi
-          if ! npm view "@dekzypedia/baileys@${{ inputs.version }}" version >/dev/null 2>&1; then
-            echo "::error::@dekzypedia/baileys@${{ inputs.version }} is not on npm." >&2
+          if ! npm view "@dekzypedia/baileys-dekzy@${{ inputs.version }}" version >/dev/null 2>&1; then
+            echo "::error::@dekzypedia/baileys-dekzy@${{ inputs.version }} is not on npm." >&2
             exit 1
           fi
           npm config set "//registry.npmjs.org/:_authToken" "$NPM_TOKEN" --location user
-          npm dist-tag add "@dekzypedia/baileys@${{ inputs.version }}" "${{ inputs.tag }}"
-          npm dist-tag ls @dekzypedia/baileys
+          npm dist-tag add "@dekzypedia/baileys-dekzy@${{ inputs.version }}" "${{ inputs.tag }}"
+          npm dist-tag ls @dekzypedia/baileys-dekzy
