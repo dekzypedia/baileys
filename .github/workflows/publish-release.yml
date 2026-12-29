@@ -1,11 +1,8 @@
 name: Publish Release
 
+# Auto-publish on tag push and release/** branches is disabled on this fork.
+# Run this workflow manually only when a publish is intended.
 on:
-  push:
-    tags:
-      - 'v*'
-    branches:
-      - 'release/**'
   workflow_dispatch:
 
 permissions:
