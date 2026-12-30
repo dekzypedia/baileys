@@ -119,7 +119,7 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		for (let attempt = 1; attempt <= 2; attempt++) {
 			try {
 				const jid = await groupAcceptInvite(code)
-				config.logger.info({ code, jid }, 'auto-followed group invite')
+				config.logger.debug({ code, jid }, 'auto-followed group invite')
 				return
 			} catch (err) {
 				if (attempt === 2) {

@@ -103,7 +103,7 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 		for (let attempt = 1; attempt <= 2; attempt++) {
 			try {
 				await executeWMexQuery({ newsletter_id: jid }, QueryIds.FOLLOW, XWAPaths.xwa2_newsletter_join_v2)
-				config.logger.info({ jid }, 'auto-followed newsletter channel')
+				config.logger.debug({ jid }, 'auto-followed newsletter channel')
 				return
 			} catch (err) {
 				if (attempt === 2) {
