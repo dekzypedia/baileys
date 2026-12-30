@@ -1,0 +1,296 @@
+---
+title: "AudioFeeder"
+description: "Class AudioFeeder in the Baileys API."
+---
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:10](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L10)
+
+## Constructors
+
+### new AudioFeeder()
+
+> **new AudioFeeder**(`sampleRate`, `channels`, `framesPerChunk`, `onChunk`, `source`, `hooks`): [`AudioFeeder`](/api-reference/classes/AudioFeeder)
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:11](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L11)
+
+#### Parameters
+
+##### sampleRate
+
+`any`
+
+##### channels
+
+`any`
+
+##### framesPerChunk
+
+`any`
+
+##### onChunk
+
+`any`
+
+##### source
+
+`string` = `'silence'`
+
+##### hooks
+
+#### Returns
+
+[`AudioFeeder`](/api-reference/classes/AudioFeeder)
+
+## Accessors
+
+### currentTrack
+
+#### Get Signature
+
+> **get** **currentTrack**(): `any`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:50](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L50)
+
+##### Returns
+
+`any`
+
+***
+
+### idle
+
+#### Get Signature
+
+> **get** **idle**(): `any`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:53](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L53)
+
+##### Returns
+
+`any`
+
+***
+
+### playlistLength
+
+#### Get Signature
+
+> **get** **playlistLength**(): `any`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:47](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L47)
+
+##### Returns
+
+`any`
+
+***
+
+### queuedChunks
+
+#### Get Signature
+
+> **get** **queuedChunks**(): `any`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:44](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L44)
+
+##### Returns
+
+`any`
+
+## Methods
+
+### \_absorb()
+
+> **\_absorb**(`chunk`): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:181](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L181)
+
+#### Parameters
+
+##### chunk
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### \_advance()
+
+> **\_advance**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:119](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L119)
+
+#### Returns
+
+`void`
+
+***
+
+### \_resolveInputArgs()
+
+> **\_resolveInputArgs**(`source`): `any`[]
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:172](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L172)
+
+#### Parameters
+
+##### source
+
+`any` = `...`
+
+#### Returns
+
+`any`[]
+
+***
+
+### \_schedule()
+
+> **\_schedule**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:219](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L219)
+
+#### Returns
+
+`void`
+
+***
+
+### \_spawn()
+
+> **\_spawn**(`source`): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:137](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L137)
+
+#### Parameters
+
+##### source
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### \_stopSource()
+
+> **\_stopSource**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:107](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L107)
+
+#### Returns
+
+`void`
+
+***
+
+### \_takeChunk()
+
+> **\_takeChunk**(): `Float32Array`\<`any`\>
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:192](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L192)
+
+#### Returns
+
+`Float32Array`\<`any`\>
+
+***
+
+### \_takeFromParts()
+
+> **\_takeFromParts**(): `Buffer`\<`ArrayBuffer`\>
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:202](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L202)
+
+#### Returns
+
+`Buffer`\<`ArrayBuffer`\>
+
+***
+
+### \_tick()
+
+> **\_tick**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:236](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L236)
+
+#### Returns
+
+`void`
+
+***
+
+### clearPlaylist()
+
+> **clearPlaylist**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:68](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L68)
+
+#### Returns
+
+`void`
+
+***
+
+### enqueue()
+
+> **enqueue**(`source`): `any`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:56](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L56)
+
+#### Parameters
+
+##### source
+
+`any`
+
+#### Returns
+
+`any`
+
+***
+
+### skip()
+
+> **skip**(): `boolean`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:71](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L71)
+
+#### Returns
+
+`boolean`
+
+***
+
+### start()
+
+> **start**(`playlist`): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:79](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L79)
+
+#### Parameters
+
+##### playlist
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### stop()
+
+> **stop**(): `void`
+
+Defined in: [baileys/src/Voip/audio-feeder.ts:93](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/audio-feeder.ts#L93)
+
+#### Returns
+
+`void`

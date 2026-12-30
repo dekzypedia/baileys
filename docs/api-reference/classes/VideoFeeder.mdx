@@ -1,0 +1,296 @@
+---
+title: "VideoFeeder"
+description: "Class VideoFeeder in the Baileys API."
+---
+
+Defined in: [baileys/src/Voip/video-feeder.ts:10](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L10)
+
+## Constructors
+
+### new VideoFeeder()
+
+> **new VideoFeeder**(`width`, `height`, `fps`, `onFrame`, `source`, `hooks`): [`VideoFeeder`](/api-reference/classes/VideoFeeder)
+
+Defined in: [baileys/src/Voip/video-feeder.ts:11](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L11)
+
+#### Parameters
+
+##### width
+
+`any`
+
+##### height
+
+`any`
+
+##### fps
+
+`any`
+
+##### onFrame
+
+`any`
+
+##### source
+
+`null` = `null`
+
+##### hooks
+
+#### Returns
+
+[`VideoFeeder`](/api-reference/classes/VideoFeeder)
+
+## Accessors
+
+### currentTrack
+
+#### Get Signature
+
+> **get** **currentTrack**(): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:48](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L48)
+
+##### Returns
+
+`any`
+
+***
+
+### idle
+
+#### Get Signature
+
+> **get** **idle**(): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:51](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L51)
+
+##### Returns
+
+`any`
+
+***
+
+### playlistLength
+
+#### Get Signature
+
+> **get** **playlistLength**(): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:45](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L45)
+
+##### Returns
+
+`any`
+
+***
+
+### queuedFrames
+
+#### Get Signature
+
+> **get** **queuedFrames**(): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:42](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L42)
+
+##### Returns
+
+`any`
+
+## Methods
+
+### \_absorb()
+
+> **\_absorb**(`chunk`): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:184](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L184)
+
+#### Parameters
+
+##### chunk
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### \_advance()
+
+> **\_advance**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:118](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L118)
+
+#### Returns
+
+`void`
+
+***
+
+### \_resolveInputArgs()
+
+> **\_resolveInputArgs**(`source`): `any`[]
+
+Defined in: [baileys/src/Voip/video-feeder.ts:172](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L172)
+
+#### Parameters
+
+##### source
+
+`any` = `...`
+
+#### Returns
+
+`any`[]
+
+***
+
+### \_schedule()
+
+> **\_schedule**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:219](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L219)
+
+#### Returns
+
+`void`
+
+***
+
+### \_spawn()
+
+> **\_spawn**(`source`): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:136](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L136)
+
+#### Parameters
+
+##### source
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### \_stopSource()
+
+> **\_stopSource**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:106](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L106)
+
+#### Returns
+
+`void`
+
+***
+
+### \_takeFrame()
+
+> **\_takeFrame**(): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:195](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L195)
+
+#### Returns
+
+`any`
+
+***
+
+### \_takeFromParts()
+
+> **\_takeFromParts**(): `Buffer`\<`ArrayBuffer`\>
+
+Defined in: [baileys/src/Voip/video-feeder.ts:202](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L202)
+
+#### Returns
+
+`Buffer`\<`ArrayBuffer`\>
+
+***
+
+### \_tick()
+
+> **\_tick**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:236](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L236)
+
+#### Returns
+
+`void`
+
+***
+
+### clearPlaylist()
+
+> **clearPlaylist**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:66](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L66)
+
+#### Returns
+
+`void`
+
+***
+
+### enqueue()
+
+> **enqueue**(`source`): `any`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:54](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L54)
+
+#### Parameters
+
+##### source
+
+`any`
+
+#### Returns
+
+`any`
+
+***
+
+### skip()
+
+> **skip**(): `boolean`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:69](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L69)
+
+#### Returns
+
+`boolean`
+
+***
+
+### start()
+
+> **start**(`playlist`): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:77](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L77)
+
+#### Parameters
+
+##### playlist
+
+`any`
+
+#### Returns
+
+`void`
+
+***
+
+### stop()
+
+> **stop**(): `void`
+
+Defined in: [baileys/src/Voip/video-feeder.ts:91](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Voip/video-feeder.ts#L91)
+
+#### Returns
+
+`void`

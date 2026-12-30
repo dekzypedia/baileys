@@ -3,9 +3,9 @@ title: "BaileysEventMap"
 description: "Type Alias BaileysEventMap in the Baileys API."
 ---
 
-> **BaileysEventMap**: `object`
+> **BaileysEventMap**: [`BusinessEventMap`](/api-reference/type-aliases/BusinessEventMap) & `object`
 
-Defined in: [baileys/src/Types/Events.ts:20](https://github.com/WhiskeySockets/Baileys/blob/master/packages/baileys/src/Types/Events.ts#L20)
+Defined in: [baileys/src/Types/Events.ts:26](https://github.com/dekzypedia/baileys/blob/master/packages/baileys/src/Types/Events.ts#L26)
 
 ## Type declaration
 
@@ -164,6 +164,8 @@ apply an action to participants in a group
 #### group.member-tag.update.label
 
 > **label**: `string`
+
+the new tag; an empty string when the member removed their tag
 
 #### group.member-tag.update.messageTimestamp?
 
@@ -425,3 +427,17 @@ presence of contact in a chat updated
 #### settings.update
 
 > **update**: \{ `setting`: `"unarchiveChats"`; `value`: `boolean`; \} \| \{ `setting`: `"locale"`; `value`: `string`; \} \| \{ `setting`: `"disableLinkPreviews"`; `value`: `proto.SyncActionValue.IPrivacySettingDisableLinkPreviewsAction`; \} \| \{ `setting`: `"timeFormat"`; `value`: `proto.SyncActionValue.ITimeFormatAction`; \} \| \{ `setting`: `"privacySettingRelayAllCalls"`; `value`: `proto.SyncActionValue.IPrivacySettingRelayAllCalls`; \} \| \{ `setting`: `"statusPrivacy"`; `value`: `proto.SyncActionValue.IStatusPrivacyAction`; \} \| \{ `setting`: `"notificationActivitySetting"`; `value`: `proto.SyncActionValue.NotificationActivitySettingAction.NotificationActivitySetting`; \} \| \{ `setting`: `"channelsPersonalisedRecommendation"`; `value`: `proto.SyncActionValue.IPrivacySettingChannelsPersonalisedRecommendationAction`; \}
+
+#### username-mapping.update
+
+> **update**: `object`
+
+username and LID learned from a message, a contact sync or a USync result; `username: null` removes the mapping
+
+#### username-mapping.update.lid
+
+> **lid**: `string`
+
+#### username-mapping.update.username
+
+> **username**: `string` \| `null`
