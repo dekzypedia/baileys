@@ -185,7 +185,7 @@ export const makeSocket = (config: SocketConfig) => {
 \x1b[35m██████╔╝███████╗██║  ██╗███████╗   ██║   
 \x1b[34m╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝   ╚═╝   
 
-\x1b[33mBaileys modifikasi by \x1b[36mdekzypedia
+\x1b[33mBaileys modifikasi by \x1b[36mdekzyy
 \x1b[32mTele: @dekzyy
 \x1b[0m`)
 	}

@@ -7,10 +7,10 @@
 		"whatsapp",
 		"automation"
 	],
-	"homepage": "https://github.com/dekzypedia/baileys",
+	"homepage": "https://github.com/dekzyy/baileys",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/dekzypedia/baileys.git",
+		"url": "git+https://github.com/dekzyy/baileys.git",
 		"directory": "packages/baileys"
 	},
 	"license": "MIT",
