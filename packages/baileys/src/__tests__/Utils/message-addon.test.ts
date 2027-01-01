@@ -6,23 +6,32 @@ import { dirname, join } from 'path'
 import P from 'pino'
 import { proto } from 'protococktail'
 import { fileURLToPath } from 'url'
-import type { BaileysEventEmitter, WAMessage, WAMessageKey } from '../../Types'
+import type { BaileysEventEmitter, CacheStore, WAMessage, WAMessageKey } from '../../Types'
 import { initAuthCreds } from '../../Utils/auth-utils'
+import { buildPollAddOptionMessage } from '../../Utils/group-history'
 import {
 	buildAddonJidCandidates,
 	decryptMessageAddon,
 	type MessageAddonDeps,
 	type MessageAddonFailureReason,
-	type MessageAddonParent
+	type MessageAddonParent,
+	SECRET_ENC_TYPE
 } from '../../Utils/message-addon'
 import {
 	type AddonUseCase,
 	type MessageSecretCrypto,
+	messageSecretCrypto,
 	nodeMessageSecretCrypto,
 	wasmMessageSecretCrypto
 } from '../../Utils/message-secret-crypto'
 import type { MessageSecretStore } from '../../Utils/message-secret-store'
-import processMessage, { cleanMessage, decryptEventResponse, decryptPollVote } from '../../Utils/process-message'
+import { getAggregateResponsesInEventMessage } from '../../Utils/messages'
+import processMessage, {
+	cleanMessage,
+	decryptEventResponse,
+	decryptPollVote,
+	isRealMessage
+} from '../../Utils/process-message'
 
 type AddonVector = {
 	name: string
@@ -189,6 +198,113 @@ describe('message secret crypto backends agree', () => {
 			const fromWasm = wasmMessageSecretCrypto!.encryptAddon(plaintext, secret, iv, id, pair, useCase)
 			expect(hex(fromWasm)).toBe(hex(fromNode))
 		}
+	})
+
+	it('works when destructured and matches the core on unusual inputs', () => {
+		if (!process.versions.bun) {
+			expect(messageSecretCrypto).toBe(wasmMessageSecretCrypto ?? nodeMessageSecretCrypto)
+		}
+
+		const { deriveAddonKey, encryptAddon, decryptAddon, deriveBotMessageKey, encryptBotMessage, decryptBotMessage } =
+			messageSecretCrypto
+		const secret = randomBytes(32)
+		const iv = randomBytes(12)
+		const plaintext = randomBytes(48)
+		const pair = { originalSender: CREATOR_LID, addonSender: VOTER_LID }
+		const bot = { msgId: PARENT_ID, targetSender: CREATOR_LID, botJid: '13135550002@s.whatsapp.net' }
+
+		const addonKey = deriveAddonKey(secret, PARENT_ID, pair.originalSender, pair.addonSender, 'Poll Vote')
+		expect(addonKey.constructor).toBe(Uint8Array)
+		expect(addonKey.buffer.byteLength).toBe(32)
+		const addonCt = encryptAddon(plaintext, secret, iv, PARENT_ID, pair, 'Poll Vote')
+		expect(decryptAddon(addonCt, iv, secret, PARENT_ID, [pair], 'Poll Vote')).toEqual({ plaintext, index: 0 })
+
+		const botKey = deriveBotMessageKey(secret, bot)
+		expect(botKey.constructor).toBe(Uint8Array)
+		expect(botKey.buffer.byteLength).toBe(32)
+		const botCt = encryptBotMessage(plaintext, secret, iv, bot)
+		expect(decryptBotMessage(botCt, iv, secret, [bot])).toEqual({ plaintext, index: 0 })
+
+		if (!wasmMessageSecretCrypto) return
+
+		// Oversized HKDF info (> 1,024 bytes), directly and ahead of a valid candidate.
+		const huge = 'a'.repeat(1200)
+		const hugePair = { originalSender: huge, addonSender: VOTER_LID }
+		expect(hex(deriveAddonKey(secret, PARENT_ID, huge, VOTER_LID, 'Poll Vote'))).toBe(
+			hex(wasmMessageSecretCrypto.deriveAddonKey(secret, PARENT_ID, huge, VOTER_LID, 'Poll Vote'))
+		)
+		expect(hex(encryptAddon(plaintext, secret, iv, PARENT_ID, hugePair, 'Poll Vote'))).toBe(
+			hex(wasmMessageSecretCrypto.encryptAddon(plaintext, secret, iv, PARENT_ID, hugePair, 'Poll Vote'))
+		)
+		expect(decryptAddon(addonCt, iv, secret, PARENT_ID, [hugePair, pair], 'Poll Vote')).toEqual({ plaintext, index: 1 })
+
+		const hugeBot = { msgId: huge, targetSender: CREATOR_LID, botJid: bot.botJid }
+		expect(hex(deriveBotMessageKey(secret, hugeBot))).toBe(
+			hex(wasmMessageSecretCrypto.deriveBotMessageKey(secret, hugeBot))
+		)
+		expect(hex(encryptBotMessage(plaintext, secret, iv, hugeBot))).toBe(
+			hex(wasmMessageSecretCrypto.encryptBotMessage(plaintext, secret, iv, hugeBot))
+		)
+		expect(decryptBotMessage(botCt, iv, secret, [hugeBot, bot])).toEqual({ plaintext, index: 1 })
+
+		// A list with a hole is refused, as the core does, even when another candidate would fit.
+		const withHole = <T>(candidate: T) => Object.assign(new Array<T>(2), { 0: candidate })
+		expect(() => decryptAddon(addonCt, iv, secret, PARENT_ID, withHole(pair), 'Poll Vote')).toThrow()
+		expect(() => decryptBotMessage(botCt, iv, secret, withHole(bot))).toThrow()
+
+		// Detached buffers throw TypeError via the core.
+		const detached = (len: number) => {
+			const arr = new Uint8Array(len)
+			structuredClone(arr.buffer, { transfer: [arr.buffer] })
+			return arr
+		}
+
+		const expectTypeError = (fn: () => unknown) => {
+			try {
+				fn()
+				throw new Error('expected TypeError')
+			} catch (error) {
+				expect((error as { name?: string })?.name).toBe('TypeError')
+			}
+		}
+
+		expectTypeError(() => deriveAddonKey(detached(32), PARENT_ID, pair.originalSender, pair.addonSender, 'Poll Vote'))
+		expectTypeError(() => encryptAddon(detached(16), secret, iv, PARENT_ID, pair, 'Poll Vote'))
+		expectTypeError(() => decryptAddon(addonCt, detached(12), secret, PARENT_ID, [pair], 'Poll Vote'))
+		expectTypeError(() => deriveBotMessageKey(detached(32), bot))
+
+		// Unknown use cases throw via the core.
+		const badUseCase = 'Report Token' as AddonUseCase
+		expect(() => deriveAddonKey(secret, PARENT_ID, pair.originalSender, pair.addonSender, badUseCase)).toThrow(
+			/unknown addon use case/
+		)
+		expect(() => encryptAddon(plaintext, secret, iv, PARENT_ID, pair, badUseCase)).toThrow(/unknown addon use case/)
+		expect(() => decryptAddon(addonCt, iv, secret, PARENT_ID, [pair], badUseCase)).toThrow(/unknown addon use case/)
+
+		// Surrogate characters across neighboring fields match the core byte-for-byte.
+		const surId = 'stanza\ud800'
+		const surPair = { originalSender: '\udc00orig\ud800', addonSender: '\udc00addon' }
+		const surBot = { msgId: 'msg\ud800', targetSender: '\udc00target\ud800', botJid: '\udc00bot' }
+		expect(hex(deriveAddonKey(secret, surId, surPair.originalSender, surPair.addonSender, 'Enc Comment'))).toBe(
+			hex(
+				wasmMessageSecretCrypto.deriveAddonKey(
+					secret,
+					surId,
+					surPair.originalSender,
+					surPair.addonSender,
+					'Enc Comment'
+				)
+			)
+		)
+		expect(hex(encryptAddon(plaintext, secret, iv, surId, surPair, 'Poll Vote'))).toBe(
+			hex(wasmMessageSecretCrypto.encryptAddon(plaintext, secret, iv, surId, surPair, 'Poll Vote'))
+		)
+		expect(hex(deriveBotMessageKey(secret, surBot))).toBe(
+			hex(wasmMessageSecretCrypto.deriveBotMessageKey(secret, surBot))
+		)
+		expect(hex(encryptBotMessage(plaintext, secret, iv, surBot))).toBe(
+			hex(wasmMessageSecretCrypto.encryptBotMessage(plaintext, secret, iv, surBot))
+		)
 	})
 })
 
@@ -364,6 +480,19 @@ describe('decryptMessageAddon', () => {
 
 	it('decrypts a poll add-option (type 5)', async () => {
 		const v = vector('poll-add-option')
+		// the KAT vector plaintext is an opaque conversation, not a
+		// pollAddOptionMessage, so seal a valid add-option payload instead
+		const message = buildPollAddOptionMessage(parentKey, 'Friday', b(v.secret), CREATOR_LID, VOTER_LID)
+		const result = await decryptMessageAddon({ key: addonKey(VOTER_LID), message }, deps())
+		expect(result).toMatchObject({
+			ok: true,
+			kind: 'pollAddOption',
+			message: { pollAddOptionMessage: { addOption: { optionName: 'Friday' } } }
+		})
+	})
+
+	it('rejects a poll add-option payload without pollAddOptionMessage', async () => {
+		const v = vector('poll-add-option')
 		const result = await decryptMessageAddon(
 			{
 				key: addonKey(VOTER_LID),
@@ -371,7 +500,51 @@ describe('decryptMessageAddon', () => {
 			},
 			deps()
 		)
-		expect(result).toMatchObject({ ok: true, kind: 'pollAddOption' })
+		expect(result).toMatchObject({ ok: false, reason: 'invalid-payload', kind: 'pollAddOption' })
+	})
+
+	it.each([
+		['missing poll key id', { pollCreationMessageKey: { remoteJid: GROUP }, addOption: { optionName: 'Friday' } }],
+		[
+			'mismatched poll key id',
+			{ pollCreationMessageKey: { ...parentKey, id: 'OTHER' }, addOption: { optionName: 'Friday' } }
+		],
+		[
+			'mismatched group remoteJid',
+			{
+				pollCreationMessageKey: { ...parentKey, remoteJid: '120363999999999999@g.us' },
+				addOption: { optionName: 'Friday' }
+			}
+		],
+		['empty optionName', { pollCreationMessageKey: parentKey, addOption: { optionName: '' } }],
+		['optionName over 2500 chars', { pollCreationMessageKey: parentKey, addOption: { optionName: 'x'.repeat(2501) } }]
+	])('rejects a poll add-option with %s', async (_, pollAddOptionMessage) => {
+		const v = vector('poll-add-option')
+		const iv = Buffer.alloc(12, 3)
+		const plaintext = proto.Message.encode({ pollAddOptionMessage }).finish()
+		const encPayload = messageSecretCrypto.encryptAddon(
+			plaintext,
+			b(v.secret),
+			iv,
+			PARENT_ID,
+			{ originalSender: CREATOR_LID, addonSender: VOTER_LID },
+			'Poll Add Option'
+		)
+		const result = await decryptMessageAddon(
+			{
+				key: addonKey(VOTER_LID),
+				message: {
+					secretEncryptedMessage: {
+						targetMessageKey: parentKey,
+						secretEncType: SECRET_ENC_TYPE.POLL_ADD_OPTION as proto.Message.SecretEncryptedMessage.SecretEncType,
+						encPayload,
+						encIv: iv
+					}
+				}
+			},
+			deps()
+		)
+		expect(result).toMatchObject({ ok: false, reason: 'invalid-payload', kind: 'pollAddOption' })
 	})
 
 	it('decrypts an edit encrypted with one LID and one PN', async () => {
@@ -610,6 +783,43 @@ describe('decryptMessageAddon: Meta AI msmsg', () => {
 		)
 		expect(result).toMatchObject({ ok: false, reason: 'decrypt-failed' })
 	})
+
+	it('rejects msmsg from a non-bot sender without looking up any secret', async () => {
+		const v = botVector('bot-reply-pn')
+		const getParent = jest.fn(storedOutbound(v.secret))
+		const result = await decryptMessageAddon(
+			{
+				key: { remoteJid: '15550008888@s.whatsapp.net', fromMe: false, id: v.msgId },
+				bot: {
+					ciphertext: b(v.envelope),
+					author: '15550008888@s.whatsapp.net',
+					targetId: OUTBOUND_ID,
+					targetSenderJid: CREATOR_PN
+				}
+			},
+			meAsCreator(getParent)
+		)
+		expect(result).toMatchObject({ ok: false, reason: 'invalid-envelope', kind: 'botMessage' })
+		expect(getParent).not.toHaveBeenCalled()
+	})
+
+	it('accepts a target_sender_jid given as our hosted LID', async () => {
+		const v = botVector('bot-reply-lid')
+		const hostedLid = `${CREATOR_LID.split('@')[0]}:99@hosted.lid`
+		const result = await decryptMessageAddon(
+			{
+				key: { remoteJid: BOT, fromMe: false, id: v.msgId },
+				bot: { ciphertext: b(v.envelope), author: BOT, targetId: OUTBOUND_ID, targetSenderJid: hostedLid }
+			},
+			meAsCreator(storedOutbound(v.secret))
+		)
+		expect(result).toMatchObject({
+			ok: true,
+			kind: 'botMessage',
+			message: { conversation: 'lid bot reply' },
+			targetKey: { remoteJid: BOT, id: OUTBOUND_ID, fromMe: true }
+		})
+	})
 })
 
 describe('cleanMessage', () => {
@@ -637,11 +847,12 @@ describe('processMessage emits decrypted addons', () => {
 	const run = async (
 		message: WAMessage,
 		getMessage: (key: WAMessageKey) => Promise<proto.IMessage | undefined>,
-		messageSecretStore?: MessageSecretStore
+		messageSecretStore?: MessageSecretStore,
+		processedMessageCache?: CacheStore
 	) => {
 		const ev = new EventEmitter() as unknown as BaileysEventEmitter
 		const events: Record<string, unknown[]> = {}
-		for (const name of ['messages.update', 'messages.reaction', 'messages.upsert'] as const) {
+		for (const name of ['messages.update', 'messages.reaction', 'messages.upsert', 'chats.update'] as const) {
 			ev.on(name, (data: unknown) => (events[name] ??= []).push(data))
 		}
 
@@ -654,7 +865,8 @@ describe('processMessage emits decrypted addons', () => {
 			logger: silent,
 			options: {},
 			getMessage,
-			messageSecretStore
+			messageSecretStore,
+			processedMessageCache
 		})
 		return events
 	}
@@ -752,6 +964,21 @@ describe('processMessage emits decrypted addons', () => {
 		expect(update.update.eventResponses).toHaveLength(1)
 	})
 
+	it('an event response that getAggregateResponsesInEventMessage counts', async () => {
+		const v = vector('event-response')
+		const events = await run(
+			inbound(VOTER_LID, { encEventResponseMessage: { eventCreationMessageKey: parentKey, ...envelope(v) } }),
+			parentStore(v.secret)
+		)
+		const [[update]] = events['messages.update'] as [[{ update: WAMessage }]]
+		const aggregate = getAggregateResponsesInEventMessage(update.update)
+		expect(aggregate).toEqual([
+			{ response: 'GOING', responders: [VOTER_LID] },
+			{ response: 'NOT_GOING', responders: [] },
+			{ response: 'MAYBE', responders: [] }
+		])
+	})
+
 	it('nothing when the parent is unknown', async () => {
 		const v = vector('poll-vote-lid')
 		const events = await run(
@@ -759,6 +986,127 @@ describe('processMessage emits decrypted addons', () => {
 			async () => undefined
 		)
 		expect(events['messages.update']).toBeUndefined()
+	})
+
+	describe('poll add-option', () => {
+		const secret = b(vector('poll-add-option').secret)
+		const addOptionMsg = (adder = VOTER_LID, optionName = 'Tacos') =>
+			inbound(adder, buildPollAddOptionMessage(parentKey, optionName, secret, CREATOR_LID, adder))
+
+		it('is excluded from isRealMessage so it does not increment chat unread counts', () => {
+			expect(isRealMessage(addOptionMsg())).toBe(false)
+		})
+
+		it('emits messages.update with pollAddOption when parent allows additions', async () => {
+			const events = await run(addOptionMsg(), async key =>
+				key.id === PARENT_ID
+					? {
+							pollCreationMessageV6: { name: 'Lunch?', allowAddOption: true },
+							messageContextInfo: { messageSecret: secret }
+						}
+					: undefined
+			)
+			const [[update]] = events['messages.update'] as [[{ key: WAMessageKey; update: WAMessage }]]
+			expect(update.key).toEqual(parentKey)
+			expect(update.update.pollAddOption).toEqual({
+				pollCreationMessageKey: parentKey,
+				addOption: { optionName: 'Tacos', optionHash: undefined, optionDatetime: undefined },
+				metadata: undefined
+			})
+			expect(events['chats.update']).toBeUndefined()
+		})
+
+		it('drops non-creator addition when parent poll does not allow additions (including under alternate key)', async () => {
+			const events = await run(addOptionMsg(), async key =>
+				key.id === PARENT_ID && key.participant === CREATOR_PN
+					? {
+							pollCreationMessageV3: { name: 'Lunch?' },
+							messageContextInfo: { messageSecret: secret }
+						}
+					: undefined
+			)
+			expect(events['messages.update']).toBeUndefined()
+		})
+
+		it('allows the poll creator to add an option even when allowAddOption is not set', async () => {
+			const events = await run(addOptionMsg(CREATOR_LID, 'Ramen'), async key =>
+				key.id === PARENT_ID
+					? {
+							pollCreationMessageV3: { name: 'Lunch?' },
+							messageContextInfo: { messageSecret: secret }
+						}
+					: undefined
+			)
+			const [[update]] = events['messages.update'] as [[{ key: WAMessageKey; update: WAMessage }]]
+			expect(update.update.pollAddOption?.addOption?.optionName).toBe('Ramen')
+		})
+
+		it('recognizes the creator from the alternate address on the message when no mapping is stored', async () => {
+			const creatorLid = '900000000001@lid'
+			const creatorPn = '900000000002@s.whatsapp.net'
+			const pollKey = { ...parentKey, participant: creatorLid }
+			const msg = inbound(creatorPn, buildPollAddOptionMessage(pollKey, 'Ramen', secret, creatorLid, creatorPn))
+			msg.key.participantAlt = creatorLid
+			const events = await run(msg, async key =>
+				key.id === PARENT_ID
+					? { pollCreationMessageV3: { name: 'Lunch?' }, messageContextInfo: { messageSecret: secret } }
+					: undefined
+			)
+			const [[update]] = events['messages.update'] as [[{ key: WAMessageKey; update: WAMessage }]]
+			expect(update.update.pollAddOption?.addOption?.optionName).toBe('Ramen')
+		})
+
+		it('drops an addition when the stored parent is not a poll', async () => {
+			const events = await run(addOptionMsg(CREATOR_LID), async key =>
+				key.id === PARENT_ID ? { conversation: 'not a poll', messageContextInfo: { messageSecret: secret } } : undefined
+			)
+			expect(events['messages.update']).toBeUndefined()
+		})
+
+		it('emits when only the secret store knows the parent', async () => {
+			const store = {
+				get: async () => ({ messageSecret: secret }),
+				rememberMessages: jest.fn(),
+				remember: jest.fn()
+			} as unknown as MessageSecretStore
+			const events = await run(addOptionMsg(), async () => undefined, store)
+			const [[update]] = events['messages.update'] as [[{ key: WAMessageKey; update: WAMessage }]]
+			expect(update.update.pollAddOption?.addOption?.optionName).toBe('Tacos')
+		})
+
+		it('rolls back idempotency marker on missing parent and succeeds on redelivery without unread inflation', async () => {
+			const map = new Map<string, unknown>()
+			const cache: CacheStore = {
+				get: <T>(k: string) => map.get(k) as T | undefined,
+				set: (k: string, v: unknown) => void map.set(k, v),
+				del: (k: string) => void map.delete(k),
+				flushAll: () => map.clear()
+			}
+
+			// First attempt before parent lands: skipped, marker rolled back, no chats.update
+			const first = await run(addOptionMsg(), async () => undefined, undefined, cache)
+			expect(first['messages.update']).toBeUndefined()
+			expect(first['chats.update']).toBeUndefined()
+			expect(map.size).toBe(0)
+
+			// Redelivery once parent is available: decrypted and emitted
+			const second = await run(
+				addOptionMsg(),
+				async key =>
+					key.id === PARENT_ID
+						? {
+								pollCreationMessageV6: { name: 'Lunch?', allowAddOption: true },
+								messageContextInfo: { messageSecret: secret }
+							}
+						: undefined,
+				undefined,
+				cache
+			)
+			const [[update]] = second['messages.update'] as [[{ key: WAMessageKey; update: WAMessage }]]
+			expect(update.update.pollAddOption?.addOption?.optionName).toBe('Tacos')
+			expect(second['chats.update']).toBeUndefined()
+			expect(map.size).toBe(1)
+		})
 	})
 })
 

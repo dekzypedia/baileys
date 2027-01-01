@@ -1,13 +1,32 @@
 import type { SignalDataSet, SignalDataTypeMap, SignalKeyStore } from '../Types'
 import type { ILogger } from './logger'
 
+const allocationHooks = Symbol('preKeyAllocation')
+
+/** Decides what happens to new pre-keys when saving them takes long. */
+export type PreKeyAllocationHooks = {
+	/** Throws once the connection that needs the keys has ended. Then they are not saved any more. */
+	assertNeeded: () => void
+	/** Another socket has saved other keys at these IDs, so they stay. Runs before the next allocation can start. */
+	onTaken?: () => void
+}
+
+type PreKeyAllocation<T = unknown> = (() => Promise<T>) & { [allocationHooks]?: PreKeyAllocationHooks }
+
+/** Marks the work of a transaction as one that only makes new pre-keys. */
+export const preKeyAllocation = <T>(hooks: PreKeyAllocationHooks, work: () => Promise<T>): PreKeyAllocation<T> =>
+	Object.assign(work, { [allocationHooks]: hooks })
+
+/** The hooks for saving what `work` changed. None if it changed anything else, as that must always be saved. */
+export const getAllocationHooks = (work: PreKeyAllocation, mutations: SignalDataSet) =>
+	work[allocationHooks] && Object.keys(mutations).every(type => type === 'pre-key') ? work[allocationHooks] : undefined
+
 /**
  * Pre-key validation + transactional-cache projection.
  *
- * Stage 1 dropped the per-instance `PQueue` map that used to live here. All
- * serialization now happens through the {@link LockManager} held by the
+ * All serialization happens through the {@link LockManager} held by the
  * caller (`auth-utils.addTransactionCapability`), so the validation read and
- * the durable write share one critical section (closes the H2 race).
+ * the durable write share one critical section.
  *
  * Methods here are pure data-mutation helpers — they assume the caller is
  * already holding any locks required by the store contract.
@@ -17,6 +36,16 @@ export class PreKeyManager {
 		private readonly store: SignalKeyStore,
 		private readonly logger: ILogger
 	) {}
+
+	/** Whether the store has another key at one of these IDs. The same key can be there after a save that failed late. */
+	async isTaken({ 'pre-key': pending = {} }: SignalDataSet): Promise<boolean> {
+		const stored = await this.store.get('pre-key', Object.keys(pending))
+		return Object.entries(pending).some(([id, key]) => {
+			const other = stored[id]
+			// some stores give the bytes as parsed JSON
+			return !!key && !!other && !Buffer.from(other.public).equals(key.public)
+		})
+	}
 
 	/**
 	 * In-transaction processing: apply updates to the in-memory cache &
@@ -28,7 +57,8 @@ export class PreKeyManager {
 		keyType: T,
 		transactionCache: SignalDataSet,
 		mutations: SignalDataSet,
-		isInTransaction: boolean
+		isInTransaction: boolean,
+		transaction?: { sealed: boolean }
 	): Promise<void> {
 		type Bucket = { [id: string]: SignalDataTypeMap[T] | null }
 
@@ -39,7 +69,7 @@ export class PreKeyManager {
 		// `SignalDataTypeMap[T] | null` value type instead of `any`. The
 		// SignalDataSet container is a distributed mapped type and assigning
 		// a non-distributed bucket back to it requires a narrow cast at the
-		// boundary (the only `as` cast remaining; pre-Stage-1 used `as any`).
+		// boundary (the only `as` cast remaining).
 		const cacheBucket: Bucket = (transactionCache[keyType] as Bucket | undefined) ?? {}
 		const mutationsBucket: Bucket = (mutations[keyType] as Bucket | undefined) ?? {}
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -65,7 +95,7 @@ export class PreKeyManager {
 		}
 
 		if (deletions.length > 0) {
-			await this.processDeletions(keyType, deletions, transactionCache, mutations, isInTransaction)
+			await this.processDeletions(keyType, deletions, transactionCache, mutations, isInTransaction, transaction)
 		}
 	}
 
@@ -74,7 +104,7 @@ export class PreKeyManager {
 	 * whose targets don't exist in the store. Mutates `data` in place. The
 	 * caller is expected to hold a lock that spans this validation read *and*
 	 * the subsequent durable write — otherwise a concurrent writer can flip
-	 * the existence state between our read and the caller's write (H2).
+	 * the existence state between our read and the caller's write.
 	 */
 	async validateDeletions<T extends keyof SignalDataTypeMap>(data: SignalDataSet, keyType: T): Promise<void> {
 		const keyData = data[keyType]
@@ -97,17 +127,36 @@ export class PreKeyManager {
 		ids: string[],
 		transactionCache: SignalDataSet,
 		mutations: SignalDataSet,
-		isInTransaction: boolean
+		isInTransaction: boolean,
+		transaction?: { sealed: boolean }
 	): Promise<void> {
 		type Bucket = { [id: string]: SignalDataTypeMap[T] | null }
 		const cacheBucket = transactionCache[keyType] as Bucket | undefined
 		const mutationsBucket = mutations[keyType] as Bucket | undefined
 
 		if (isInTransaction) {
-			// In transaction, only allow deletion if key exists in cache
+			// Check the transaction cache first; fall back to the backing store for
+			// keys that were not read earlier in this transaction.
+			const uncachedIds: string[] = []
 			for (const keyId of ids) {
-				if (cacheBucket?.[keyId]) {
+				if (!cacheBucket || !Object.prototype.hasOwnProperty.call(cacheBucket, keyId)) {
+					uncachedIds.push(keyId)
+				} else if (cacheBucket[keyId]) {
 					cacheBucket[keyId] = null
+					if (mutationsBucket) mutationsBucket[keyId] = null
+				} else {
+					this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record (in transaction)')
+				}
+			}
+
+			if (!uncachedIds.length) return
+			const existingKeys = await this.store.get(keyType, uncachedIds)
+			if (transaction?.sealed) return
+			for (const keyId of uncachedIds) {
+				// A later set in this transaction takes precedence over the snapshot from the store.
+				if (mutationsBucket && keyId in mutationsBucket) continue
+				if (existingKeys[keyId]) {
+					if (cacheBucket) cacheBucket[keyId] = null
 					if (mutationsBucket) mutationsBucket[keyId] = null
 				} else {
 					this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record (in transaction)')

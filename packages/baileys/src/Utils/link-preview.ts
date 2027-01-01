@@ -1,11 +1,14 @@
 import { Boom } from '@hapi/boom'
 import { promises as dns } from 'dns'
-import http from 'http'
-import https from 'https'
+import type { IncomingMessage } from 'http'
+import type { Agent } from 'https'
 import { BlockList, isIP, type LookupFunction } from 'net'
 import { Readable, Transform } from 'stream'
 import zlib from 'zlib'
 import type { WAMediaUploadFunction, WAUrlInfo } from '../Types'
+import { describeError } from './describe-error'
+import { toHeaderRecord, withoutPrivateHeaders } from './headers'
+import { getCustomGlobalDispatcher, httpFetch, REDIRECT_STATUSES } from './http-request'
 import type { ILogger } from './logger'
 import { prepareWAMessageMedia } from './messages'
 import { extractImageThumb } from './messages-media'
@@ -77,10 +80,11 @@ const resolvePublicAddresses = async (hostname: string) => {
 }
 
 /**
- * Throws unless `url` is http(s) and every address its host resolves to is public.
- * Link previews fetch URLs taken from message text and from the fetched page,
- * so without this a preview can reach services on the local network.
- * @returns the first resolved address
+ * Checks that a link leads to a public address, so a link preview can't reach your local network.
+ *
+ * @param url - the link
+ * @returns the first address of its server
+ * @throws `Boom` 400 if it isn't an `http` or `https` link, or 403 if an address isn't public
  */
 export const assertPublicHttpUrl = async (url: string) => {
 	let parsed: URL
@@ -117,19 +121,6 @@ const publicOnlyLookup: LookupFunction = (hostname, options, callback) => {
 
 type PreviewFetchOptions = URLGenerationOptions['fetchOpts']
 
-/** redirect statuses fetch follows; a 304 with a Location is not a redirect */
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
-
-/**
- * Whether the app installed its own global undici dispatcher (setGlobalDispatcher),
- * for example a ProxyAgent. Requests then go through fetch so they keep using it.
- * Node installs a plain Agent there on first fetch, which does not count.
- */
-const hasGlobalDispatcher = () => {
-	const dispatcher = (globalThis as any)[Symbol.for('undici.globalDispatcher.1')]
-	return Boolean(dispatcher) && dispatcher.constructor?.name !== 'Agent'
-}
-
 /** Errors the stream once more than `maxBytes` have passed through */
 const limitBytes = (body: Readable, maxBytes: number | undefined): Readable => {
 	if (!maxBytes) {
@@ -159,35 +150,8 @@ type PreviewResponse = {
 	body: Readable
 }
 
-const toHeaderRecord = (headers: HeadersInit | Headers | undefined) => {
-	const record: Record<string, string> = {}
-	new Headers(headers ?? {}).forEach((value, key) => {
-		record[key] = value
-	})
-	return record
-}
-
-/**
- * Headers sent to an origin other than the one the preview was requested for.
- * Any other header (Authorization, Cookie, an API key) may be a credential
- * for the requested origin, so it is not sent elsewhere.
- */
-const CROSS_ORIGIN_HEADERS = new Set([
-	'accept',
-	'accept-language',
-	'accept-encoding',
-	'user-agent',
-	'cache-control',
-	'pragma'
-])
-
-const headersForOrigin = (headers: Record<string, string>, credentialOrigin: string, url: URL) => {
-	if (url.origin === credentialOrigin) {
-		return headers
-	}
-
-	return Object.fromEntries(Object.entries(headers).filter(([name]) => CROSS_ORIGIN_HEADERS.has(name)))
-}
+const headersForOrigin = (headers: Record<string, string>, credentialOrigin: string, url: URL) =>
+	url.origin === credentialOrigin ? headers : withoutPrivateHeaders(headers)
 
 const createDecoder = (coding: string) => {
 	switch (coding) {
@@ -207,7 +171,7 @@ const createDecoder = (coding: string) => {
  * node http does not decode response bodies, unlike fetch. Codings are listed in
  * the order they were applied, so they are undone from last to first.
  */
-const decodeBody = (res: http.IncomingMessage): Readable => {
+const decodeBody = (res: IncomingMessage): Readable => {
 	const codings = (res.headers['content-encoding'] ?? '')
 		.split(',')
 		.map(coding => coding.trim().toLowerCase())
@@ -227,9 +191,10 @@ const decodeBody = (res: http.IncomingMessage): Readable => {
 }
 
 /** One request with node http(s), with the address checked at connect time */
-const requestDirect = (url: URL, headers: Record<string, string>, signal: AbortSignal | undefined) =>
-	new Promise<PreviewResponse>((resolve, reject) => {
-		const client = url.protocol === 'https:' ? https : http
+const requestDirect = async (url: URL, headers: Record<string, string>, signal: AbortSignal | undefined) => {
+	// Not imported at the top: `import 'http'` reads every export of the module, and for some Node loads all of undici
+	const { default: client } = url.protocol === 'https:' ? await import('https') : await import('http')
+	return new Promise<PreviewResponse>((resolve, reject) => {
 		let responded = false
 		const req = client.request(url, { method: 'GET', headers, lookup: publicOnlyLookup, agent: false, signal }, res => {
 			responded = true
@@ -264,18 +229,20 @@ const requestDirect = (url: URL, headers: Record<string, string>, signal: AbortS
 		})
 		req.end()
 	})
+}
 
 /**
  * One request through fetch. Used when the app routes requests through its own
- * dispatcher or a proxyUrl: the proxy connects, so only the pre-check applies.
+ * agent, dispatcher or a proxyUrl: the proxy connects, so only the pre-check applies.
  */
 const requestViaFetch = async (
 	url: URL,
 	headers: Record<string, string>,
 	signal: AbortSignal | undefined,
-	{ dispatcher, proxyUrl }: PreviewFetchOptions
+	{ agent, dispatcher, proxyUrl }: PreviewFetchOptions
 ): Promise<PreviewResponse> => {
-	const response = await fetch(proxyUrl ? proxyUrl + url.toString() : url.toString(), {
+	const response = await httpFetch(proxyUrl ? proxyUrl + url.toString() : url.toString(), {
+		agent,
 		dispatcher,
 		method: 'GET',
 		headers,
@@ -333,7 +300,7 @@ const resolveRedirect = (location: string, current: URL, proxyUrl: string | unde
 /**
  * Fetches a URL for a link preview. Every hop, redirects included, must be
  * http(s) and resolve to public addresses only. Headers other than
- * CROSS_ORIGIN_HEADERS are only sent to `credentialOrigin`, which defaults to
+ * PUBLIC_HEADERS are only sent to `credentialOrigin`, which defaults to
  * the origin of `url`.
  */
 const fetchPreviewResource = async (
@@ -350,7 +317,7 @@ const fetchPreviewResource = async (
 		await untilAborted(assertPublicHttpUrl(current.toString()), signal)
 		const hopHeaders = headersForOrigin(headers, credentialOrigin, current)
 		const response =
-			fetchOpts.dispatcher || fetchOpts.proxyUrl || hasGlobalDispatcher()
+			fetchOpts.agent || fetchOpts.dispatcher || fetchOpts.proxyUrl || getCustomGlobalDispatcher()
 				? await requestViaFetch(current, hopHeaders, signal, fetchOpts)
 				: await requestDirect(current, hopHeaders, signal)
 		const location = response.headers['location']
@@ -416,27 +383,37 @@ const getCompressedJpegThumbnail = async (
 	return result
 }
 
+/** How to make a link preview. */
 export type URLGenerationOptions = {
+	/** The width of the image, in pixels. */
 	thumbnailWidth: number
+	/** How to download the page and its image. */
 	fetchOpts: {
-		/** Timeout in ms */
+		/** Timeout in ms. */
 		timeout: number
+		/** Put in front of the link, for proxies that work that way. */
 		proxyUrl?: string
-		/** undici dispatcher (for example a ProxyAgent). The address is checked before each request, not when the dispatcher connects. */
+		/** An undici dispatcher, for example a `ProxyAgent`. The address is checked before each request, not when the dispatcher connects. */
 		dispatcher?: RequestInit['dispatcher']
-		/** refuse thumbnail images larger than this many bytes */
+		/** Node http(s) Agent (for example an HttpsProxyAgent), checked the same way as `dispatcher`. */
+		agent?: Agent
+		/** Refuse thumbnail images larger than this many bytes. */
 		maxContentLength?: number
+		/** Headers for the requests. Another website gets only harmless ones. */
 		headers?: HeadersInit
 	}
+	/** Uploads the image, so WhatsApp can show a large preview. Pass `sock.waUploadToServer`. */
 	uploadImage?: WAMediaUploadFunction
+	/** Gets errors. */
 	logger?: ILogger
 }
 
 /**
- * Given a piece of text, checks for any URL present, generates link preview for the same and returns it
- * Return undefined if the fetch failed or no URL was found
- * @param text first matched URL in text
- * @returns the URL info required to generate link preview
+ * Makes the preview of a link. Needs `link-preview-js`.
+ *
+ * @param text - the link
+ * @param opts - how to make it
+ * @returns the preview, or `undefined` if the page has no title or couldn't be read
  */
 export const getUrlInfo = async (
 	text: string,
@@ -448,7 +425,7 @@ export const getUrlInfo = async (
 	try {
 		const { getPreviewFromContent } = await import('link-preview-js')
 		let previewLink = text
-		if (!text.startsWith('https://') && !text.startsWith('http://')) {
+		if (!/^https?:\/\//i.test(text)) {
 			previewLink = 'https://' + previewLink
 		}
 
@@ -487,19 +464,23 @@ export const getUrlInfo = async (
 						{
 							upload: opts.uploadImage,
 							mediaTypeOverride: 'thumbnail-link',
+							logger: opts.logger,
 							options: opts.fetchOpts
 						}
 					)
-					urlInfo.jpegThumbnail = imageMessage?.jpegThumbnail ? Buffer.from(imageMessage.jpegThumbnail) : undefined
-					urlInfo.highQualityThumbnail = imageMessage || undefined
+					urlInfo.jpegThumbnail = imageMessage?.jpegThumbnail?.length
+						? Buffer.from(imageMessage.jpegThumbnail)
+						: undefined
+					// WA Web (WAWebMediaLinkPreviewUtils / WAWebMediaDownloadMmsThumbnail) requires width and height to render HQ previews
+					urlInfo.highQualityThumbnail = imageMessage?.width && imageMessage.height ? imageMessage : undefined
 				} else if (image) {
 					urlInfo.jpegThumbnail = (await getCompressedJpegThumbnail(image, opts, pageOrigin)).buffer
 				}
 			} catch (error: any) {
-				opts.logger?.debug(
-					{ err: error instanceof Error ? error.stack : error, url: previewLink },
-					'error in generating thumbnail'
-				)
+				const { name, code, message, stack } = describeError(error)
+				// errors with a text code, such as ENOTFOUND, name the host of the link in their message
+				const err = typeof code === 'string' ? { name, code } : { name, code, message, stack }
+				opts.logger?.debug({ err }, 'error in generating thumbnail')
 			}
 
 			return urlInfo

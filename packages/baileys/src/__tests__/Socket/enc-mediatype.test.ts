@@ -63,8 +63,8 @@ const relay = async (message: WAMessageContent, participant?: { jid: string; cou
 		[`tctoken:${CONTACT_LID}`, { token: Buffer.alloc(0), senderTimestamp: Math.floor(Date.now() / 1000) }]
 	])
 	const devices = new Map<string, unknown>([
-		['5550001111', [{ user: '5550001111', server: 's.whatsapp.net', device: 0 }]],
-		['5511999999999', []]
+		['5550001111@s.whatsapp.net', [{ user: '5550001111', server: 's.whatsapp.net', device: 0 }]],
+		['5511999999999@s.whatsapp.net', []]
 	])
 	const sock = makeWASocket({
 		...DEFAULT_CONNECTION_CONFIG,
@@ -142,7 +142,8 @@ describe('<enc mediatype> of wrapped messages', () => {
 		['a location', { locationMessage: { degreesLatitude: 1, degreesLongitude: 2 } }, 'location'],
 		['a live location shared as a location', { locationMessage: { isLive: true } }, 'livelocation'],
 		['a plain image', image, 'image'],
-		['a plain document', document, 'document']
+		['a plain document', document, 'document'],
+		['a chat theme', { protocolMessage: { type: 34, chatThemeSetting: { colorSchemeId: 'Red' } } }, 'chat_theme']
 	])('is set for %s', async (_, message, mediatype) => {
 		const types = encMediaTypes(await relay(message))
 		expect(types.length).toBeGreaterThan(0)
@@ -157,5 +158,80 @@ describe('<enc mediatype> of wrapped messages', () => {
 		const types = encMediaTypes(await relay(message))
 		expect(types.length).toBeGreaterThan(0)
 		expect(types.every(type => type === undefined)).toBe(true)
+	})
+})
+
+// WA Web: typeAttributeFromProtobuf (WAWebE2EProtoUtils) and mediaTypeFromProtobuf (WAWebBackendJobsCommon)
+describe('stanza type', () => {
+	it.each<[string, WAMessageContent, string, string | undefined]>([
+		['a round video', { ptvMessage: { mimetype: 'video/mp4' } }, 'media', 'ptv'],
+		['a location', { locationMessage: { degreesLatitude: 1, degreesLongitude: 2 } }, 'media', 'location'],
+		['a live location', { locationMessage: { isLive: true } }, 'media', 'livelocation'],
+		['music', { musicMessage: { embeddedMusic: { musicContentMediaId: 'm1' } } }, 'media', 'music'],
+		['an event invite', { eventInviteMessage: { eventTitle: 'Meetup' } }, 'media', 'url'],
+		[
+			'a text with a link preview',
+			{ extendedTextMessage: { text: 'see https://example.com', matchedText: 'https://example.com' } },
+			'media',
+			'url'
+		],
+		[
+			'a disappearing text with a link preview',
+			{ ephemeralMessage: { message: { extendedTextMessage: { matchedText: 'https://example.com' } } } },
+			'media',
+			'url'
+		],
+		['a text with a blank matched link', { extendedTextMessage: { text: 'hi', matchedText: '  ' } }, 'text', undefined],
+		['a text with only a title', { extendedTextMessage: { text: 'hi', title: 'Example' } }, 'text', undefined],
+		['a link without a preview', { extendedTextMessage: { text: 'https://example.com' } }, 'text', undefined],
+		[
+			'an edit to a text with a link preview',
+			{
+				protocolMessage: {
+					type: 14,
+					key: { id: 'MSG_0', fromMe: true, remoteJid: CONTACT },
+					editedMessage: { extendedTextMessage: { matchedText: 'https://example.com' } }
+				}
+			},
+			'text',
+			undefined
+		],
+		['an instant image', { instantImageMessage: { mimetype: 'image/jpeg' } }, 'media', 'instant_image'],
+		['an instant video', { instantVideoMessage: { mimetype: 'video/mp4' } }, 'media', 'instant_video'],
+		['an event edit', { secretEncryptedMessage: { secretEncType: 1 } }, 'event', undefined],
+		['a poll edit', { secretEncryptedMessage: { secretEncType: 4 } }, 'poll', undefined],
+		['text', { conversation: 'hi' }, 'text', undefined]
+	])('of %s', async (_, message, type, mediatype) => {
+		const stanza = await relay(message)
+		expect(stanza.attrs.type).toBe(type)
+		expect(new Set(encMediaTypes(stanza))).toEqual(new Set([mediatype]))
+	})
+
+	it.each<[string, WAMessageContent, Record<string, string>]>([
+		['an event invite', { eventInviteMessage: { eventTitle: 'Meetup' } }, { context_source: 'event_invitation' }],
+		['a poll edit', { secretEncryptedMessage: { secretEncType: 4 } }, { polltype: 'edit' }]
+	])('marks %s in <meta>', async (_, message, attrs) => {
+		const stanza = await relay(message)
+		const meta = (stanza.content as BinaryNode[]).filter(child => child.tag === 'meta')
+		expect(meta.map(node => ({ ...node.attrs }))).toEqual([attrs])
+	})
+})
+
+// WA Web: typeAttributeFromProtobuf (WAWebE2EProtoUtils) sends packs as media, mediaTypeFromProtobuf tags them sticker_pack
+describe('sticker pack stanza', () => {
+	it('is sent as media with <enc mediatype="sticker_pack">', async () => {
+		const stanza = await relay({
+			stickerPackMessage: {
+				stickerPackId: 'pack',
+				name: 'Pack',
+				publisher: 'Me',
+				directPath: '/v/t62.sticker-pack/1.enc',
+				mediaKey: new Uint8Array(32),
+				stickers: [{ fileName: 'a.webp', mimetype: 'image/webp' }]
+			}
+		})
+
+		expect(stanza.attrs.type).toBe('media')
+		expect(new Set(encMediaTypes(stanza))).toEqual(new Set(['sticker_pack']))
 	})
 })

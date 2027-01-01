@@ -1,5 +1,11 @@
 import type { LIDMappingStore } from '../Signal/lid-mapping'
-import type { SignalDataTypeMap, SignalKeyStoreWithRecordTransaction, SignalKeyStoreWithTransaction } from '../Types'
+import type {
+	ServerProps,
+	SignalDataTypeMap,
+	SignalKeyStoreWithRecordTransaction,
+	SignalKeyStoreWithTransaction,
+	TcTokenLifetime
+} from '../Types'
 import type { BinaryNode } from '../WABinary'
 import {
 	getBinaryNodeChild,
@@ -12,30 +18,37 @@ import {
 	jidDecode,
 	jidNormalizedUser
 } from '../WABinary'
+import { afterTransaction, sealedTransaction } from './async-context'
+import { describeError } from './describe-error'
 import { unixTimestampSeconds } from './generics'
 import type { ILogger } from './logger'
 
 // Same phone-number pattern as WABinary's isJidBot, applied against the user
 // part so the check is invariant to @c.us ↔ @s.whatsapp.net normalization.
 const BOT_PHONE_REGEX = /^1313555\d{4}$|^131655500\d{2}$/
+const AI_HUB_LID_USER = '165332417282214'
 
 /**
- * Mirrors WA Web's `Wid.isRegularUser()` (user ∧ ¬PSA ∧ ¬Bot). Used to gate tctoken
- * storage against malformed notifications — WA Web filters server-side but we
- * defend here for parity with `WAWebSetTcTokenChatAction.handleIncomingTcToken`.
+ * Mirrors WA Web's `Wid.isRegularUser()` (user ∧ ¬PSA ∧ ¬Bot ∧ ¬AiHub).
  * Works for both pre- and post-normalized JIDs (`@c.us` vs `@s.whatsapp.net`).
  */
-function isRegularUser(jid: string | undefined): boolean {
-	const user = jidDecode(jid)?.user
+export function isRegularUser(jid: string | undefined): boolean {
+	const decoded = jidDecode(jid)
+	const user = decoded?.user
 	if (!jid || !user) return false
 	if (user === '0') return false // PSA
 	if (BOT_PHONE_REGEX.test(user)) return false // Bot by phone pattern
 	if (isJidMetaAI(jid)) return false // MetaAI (@bot server)
+	if (user === AI_HUB_LID_USER && decoded.server === 'lid') return false // AiHub (WAWebWid.isAiHub)
 	return !!(isPnUser(jid) || isLidUser(jid) || isHostedPnUser(jid) || isHostedLidUser(jid) || jid.endsWith('@c.us'))
 }
 
-const TC_TOKEN_BUCKET_DURATION = 604800 // 7 days
-const TC_TOKEN_NUM_BUCKETS = 4 // ~28-day rolling window
+/** WA Web's defaults (AB props 865 and 909, 996 and 997): 4 weeks. The server can send others. */
+export const DEFAULT_TC_TOKEN_LIFETIME: TcTokenLifetime = { duration: 604800, buckets: 4 }
+/** What the server sent in December 2026: 26 weeks */
+const UNKNOWN_TC_TOKEN_LIFETIME: TcTokenLifetime = { duration: 604800, buckets: 26 }
+/** WAWebTrustedContactsUtils caps the length at 180 days */
+const TC_TOKEN_MAX_BUCKET_DURATION = 15552000
 
 /** Sentinel key under `tctoken` store holding a JSON array of tracked storage JIDs for cross-session pruning. */
 export const TC_TOKEN_INDEX_KEY = '__index'
@@ -81,8 +94,7 @@ export async function buildMergedTcTokenIndexWrite(
  * Atomically commit a tctoken index update (and any accompanying per-jid
  * token writes) under a `transactWith` lock on the index record.
  *
- * Stage 10 closure of the audit's deferred tc-token item: two concurrent
- * callers using {@link buildMergedTcTokenIndexWrite} + a manual
+ * Two concurrent callers using {@link buildMergedTcTokenIndexWrite} + a manual
  * `keys.set` would each read the same pre-merge state and then commit
  * their own merge, losing the other's additions. Wrapping the read +
  * write in one transactWith on `{ type: 'tctoken', id: '__index' }`
@@ -98,11 +110,15 @@ export async function buildMergedTcTokenIndexWrite(
 export async function commitTcTokenWithIndex(
 	keys: SignalKeyStoreWithRecordTransaction,
 	addedJids: Iterable<string>,
-	extraWrites?: { [jid: string]: SignalDataTypeMap['tctoken'] | null }
+	extraWrites?: { [jid: string]: SignalDataTypeMap['tctoken'] | null },
+	signal?: AbortSignal
 ): Promise<void> {
 	const recordIds = [TC_TOKEN_INDEX_KEY, ...Object.keys(extraWrites ?? {})]
 	await keys.transactWith({ records: recordIds.map(id => ({ type: 'tctoken', id })) }, async () => {
+		if (signal?.aborted) return
 		const persisted = await readTcTokenIndex(keys)
+		// The socket may have logged out while the store was reading the old index.
+		if (signal?.aborted) return
 		const merged = new Set(persisted)
 		for (const jid of addedJids) {
 			if (jid && jid !== TC_TOKEN_INDEX_KEY) merged.add(jid)
@@ -117,24 +133,32 @@ export async function commitTcTokenWithIndex(
 	})
 }
 
-// WA Web has separate sender/receiver AB props for these but they're identical today
-export function isTcTokenExpired(timestamp: number | string | null | undefined): boolean {
+/** Whether a token (or the record of one we sent) is too old to use. Without `lifetime`, WA Web's defaults count. */
+export function isTcTokenExpired(
+	timestamp: number | string | null | undefined,
+	{ duration, buckets }: TcTokenLifetime = DEFAULT_TC_TOKEN_LIFETIME
+): boolean {
 	if (timestamp === null || timestamp === undefined) return true
 	const ts = typeof timestamp === 'string' ? parseInt(timestamp) : timestamp
 	if (isNaN(ts)) return true
-	const now = Math.floor(Date.now() / 1000)
-	const currentBucket = Math.floor(now / TC_TOKEN_BUCKET_DURATION)
-	const cutoffBucket = currentBucket - (TC_TOKEN_NUM_BUCKETS - 1)
-	const cutoffTimestamp = cutoffBucket * TC_TOKEN_BUCKET_DURATION
-	return ts < cutoffTimestamp
+	const length = Math.min(duration, TC_TOKEN_MAX_BUCKET_DURATION)
+	const currentBucket = Math.floor(Date.now() / 1000 / length)
+	return ts < (currentBucket - (buckets - 1)) * length
 }
 
-export function shouldSendNewTcToken(senderTimestamp: number | undefined): boolean {
+/** Whether a token may be deleted. Until the server told the `lifetime`, only what is too old in any case. */
+export const canDeleteTcToken = (
+	timestamp: number | string | null | undefined,
+	lifetime: TcTokenLifetime | undefined
+): boolean => isTcTokenExpired(timestamp, lifetime ?? UNKNOWN_TC_TOKEN_LIFETIME)
+
+export function shouldSendNewTcToken(
+	senderTimestamp: number | undefined,
+	{ duration }: TcTokenLifetime = DEFAULT_TC_TOKEN_LIFETIME
+): boolean {
 	if (senderTimestamp === undefined) return true
 	const now = Math.floor(Date.now() / 1000)
-	const currentBucket = Math.floor(now / TC_TOKEN_BUCKET_DURATION)
-	const senderBucket = Math.floor(senderTimestamp / TC_TOKEN_BUCKET_DURATION)
-	return currentBucket > senderBucket
+	return Math.floor(now / duration) > Math.floor(senderTimestamp / duration)
 }
 
 /** Resolve JID to LID for tctoken storage (WA Web stores under LID) */
@@ -176,13 +200,15 @@ type TcTokenParams = {
 		keys: SignalKeyStoreWithTransaction
 	}
 	getLIDForPN: (pn: string) => Promise<string | null>
+	lifetime?: TcTokenLifetime
 }
 
 export async function buildTcTokenFromJid({
 	authState,
 	jid,
 	baseContent = [],
-	getLIDForPN
+	getLIDForPN,
+	lifetime
 }: TcTokenParams): Promise<BinaryNode[] | undefined> {
 	try {
 		const storageJid = await resolveTcTokenJid(jid, getLIDForPN)
@@ -191,8 +217,8 @@ export async function buildTcTokenFromJid({
 		const tcTokenBuffer = entry?.token
 		const timestamp = entry?.timestamp
 
-		if (!tcTokenBuffer?.length || timestamp === undefined || isTcTokenExpired(timestamp)) {
-			if (tcTokenBuffer) {
+		if (!tcTokenBuffer?.length || timestamp === undefined || isTcTokenExpired(timestamp, lifetime)) {
+			if (tcTokenBuffer && canDeleteTcToken(timestamp, lifetime)) {
 				// Preserve senderTimestamp so shouldSendNewTcToken() keeps its dedupe state
 				// after we drop the unusable peer token. Only wipe the record entirely when
 				// there's nothing worth keeping.
@@ -223,6 +249,7 @@ type StoreTcTokensParams = {
 	fallbackJid: string
 	keys: SignalKeyStoreWithTransaction
 	getLIDForPN: (pn: string) => Promise<string | null>
+	signal?: AbortSignal
 	onNewJidStored?: (jid: string) => void
 }
 
@@ -231,6 +258,7 @@ export async function storeTcTokensFromIqResult({
 	fallbackJid,
 	keys,
 	getLIDForPN,
+	signal,
 	onNewJidStored
 }: StoreTcTokensParams) {
 	const tokensNode = getBinaryNodeChild(result, 'tokens')
@@ -247,6 +275,7 @@ export async function storeTcTokensFromIqResult({
 		if (!isRegularUser(rawJid)) continue
 		const storageJid = await resolveTcTokenJid(rawJid, getLIDForPN)
 		const existingTcData = await keys.get('tctoken', [storageJid])
+		if (signal?.aborted) return
 		const existingEntry = existingTcData[storageJid]
 
 		const existingTs = existingEntry?.timestamp ? Number(existingEntry.timestamp) : 0
@@ -271,33 +300,105 @@ export async function storeTcTokensFromIqResult({
 type TcTokenSocket = {
 	authState: { keys: SignalKeyStoreWithTransaction }
 	signalRepository: { lidMapping: Pick<LIDMappingStore, 'getLIDForPN' | 'getPNForLID'> }
+	serverProps?: Partial<ServerProps>
 }
 
 type TcTokenIssuanceSocket = TcTokenSocket & {
 	authState: { keys: SignalKeyStoreWithRecordTransaction }
-	serverProps: { lidTrustedTokenIssueToLid: boolean }
+	serverProps: Pick<ServerProps, 'lidTrustedTokenIssueToLid' | 'tcTokenSentLifetime'>
 	issuePrivacyTokens(jids: string[], timestamp?: number): Promise<BinaryNode>
 }
 
 const inFlightIssuances = new WeakMap<SignalKeyStoreWithTransaction, Set<string>>()
 
-/** Read the unexpired trusted-contact token for a peer in its storage namespace. */
-export async function readTcToken(sock: TcTokenSocket, jid: string, logger?: ILogger): Promise<Uint8Array | undefined> {
+/**
+ * Reads the token that shows a contact you have talked before. WhatsApp wants it for some messages and calls.
+ *
+ * @param sock - the socket
+ * @param jid - the contact
+ * @param logger - gets errors
+ * @param options - `useUSync: false` to use only LIDs already known, instead of asking WhatsApp
+ * @returns the token, or `undefined` if there is none or it expired
+ */
+export async function readTcToken(
+	sock: TcTokenSocket,
+	jid: string,
+	logger?: ILogger,
+	/** `useUSync: false` only uses the LIDs already known, instead of asking WhatsApp for a missing one */
+	options?: { useUSync?: boolean }
+): Promise<Uint8Array | undefined> {
 	try {
 		const { lidMapping } = sock.signalRepository
-		const storageJid = await resolveTcTokenJid(jidNormalizedUser(jid), lidMapping.getLIDForPN.bind(lidMapping))
+		const storageJid = await resolveTcTokenJid(jidNormalizedUser(jid), pn => lidMapping.getLIDForPN(pn, options))
 		const { [storageJid]: entry } = await sock.authState.keys.get('tctoken', [storageJid])
-		if (entry?.token?.length && !isTcTokenExpired(entry.timestamp)) {
+		if (entry?.token?.length && !isTcTokenExpired(entry.timestamp, sock.serverProps?.tcTokenLifetime)) {
 			return entry.token
 		}
 	} catch (err) {
 		// A token-store failure must not prevent placing a call.
-		logger?.debug({ err, jid }, 'failed to read tctoken')
+		logger?.debug({ err: describeError(err), jid }, 'failed to read tctoken')
 	}
 }
 
-/** Issue a trusted-contact token after a send if the peer is eligible and the token is due. */
+/** Reads the tokens of several people at once, by the JID asked for. Uses only LIDs already known. */
+export async function readTcTokens(
+	sock: TcTokenSocket,
+	jids: string[],
+	logger?: ILogger
+): Promise<Map<string, Uint8Array>> {
+	const tokens = new Map<string, Uint8Array>()
+	try {
+		const { lidMapping } = sock.signalRepository
+		const storageJids = await Promise.all(
+			jids.map(jid => resolveTcTokenJid(jidNormalizedUser(jid), pn => lidMapping.getLIDForPN(pn, { useUSync: false })))
+		)
+		const entries = await sock.authState.keys.get('tctoken', [...new Set(storageJids)])
+		for (const [index, jid] of jids.entries()) {
+			const entry = entries[storageJids[index]!]
+			if (entry?.token?.length && !isTcTokenExpired(entry.timestamp, sock.serverProps?.tcTokenLifetime)) {
+				tokens.set(jid, entry.token)
+			}
+		}
+	} catch (err) {
+		// what they are for also works without them
+		logger?.debug({ err: describeError(err) }, 'failed to read tctokens')
+	}
+
+	return tokens
+}
+
+/** The people to put in a group, with their tokens if WhatsApp wants them (WASmaxOutGroupsCreateRequest) */
+export async function participantNodesWithTcTokens(
+	sock: TcTokenSocket,
+	jids: string[],
+	enabled: boolean | undefined,
+	logger?: ILogger
+): Promise<BinaryNode[]> {
+	// a copy, as the app may change its list meanwhile
+	const people = [...jids]
+	const tokens = enabled ? await readTcTokens(sock, people, logger) : undefined
+	return people.map(jid => {
+		const token = tokens?.get(jid)
+		return {
+			tag: 'participant',
+			attrs: { jid },
+			...(token ? { content: [{ tag: 'privacy', attrs: {}, content: token }] } : {})
+		}
+	})
+}
+
+/**
+ * Gives a contact a token that shows you have talked before, unless they got one a short while ago.
+ *
+ * @param sock - the socket
+ * @param jid - the contact
+ * @param logger - gets errors
+ */
 export async function issueTcTokenIfNeeded(sock: TcTokenIssuanceSocket, jid: string, logger?: ILogger): Promise<void> {
+	return afterTransaction(sock.authState.keys, issueToken)(sock, jid, logger)
+}
+
+async function issueToken(sock: TcTokenIssuanceSocket, jid: string, logger?: ILogger): Promise<void> {
 	try {
 		const userJid = jidNormalizedUser(jid)
 		if (!isRegularUser(userJid)) return
@@ -317,7 +418,7 @@ export async function issueTcTokenIfNeeded(sock: TcTokenIssuanceSocket, jid: str
 		inFlight.add(storageJid)
 		try {
 			const { [storageJid]: entry } = await keys.get('tctoken', [storageJid])
-			if (!shouldSendNewTcToken(entry?.senderTimestamp)) return
+			if (!shouldSendNewTcToken(entry?.senderTimestamp, sock.serverProps.tcTokenSentLifetime)) return
 
 			const issueTimestamp = unixTimestampSeconds()
 			const issueJid = await resolveIssuanceJid(
@@ -329,6 +430,7 @@ export async function issueTcTokenIfNeeded(sock: TcTokenIssuanceSocket, jid: str
 			const result = await sock.issuePrivacyTokens([issueJid], issueTimestamp)
 			await storeTcTokensFromIqResult({ result, fallbackJid: storageJid, keys, getLIDForPN })
 
+			if (sealedTransaction(keys)) return
 			await keys.transactWith(
 				{
 					records: [
@@ -351,6 +453,6 @@ export async function issueTcTokenIfNeeded(sock: TcTokenIssuanceSocket, jid: str
 			inFlight.delete(storageJid)
 		}
 	} catch (err) {
-		logger?.debug({ err }, 'tctoken issuance failed')
+		logger?.debug({ err: describeError(err) }, 'tctoken issuance failed')
 	}
 }

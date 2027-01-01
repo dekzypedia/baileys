@@ -3,6 +3,7 @@ import { createHash } from 'crypto'
 import { createWriteStream, promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { pipeline } from 'stream/promises'
 import type {
 	CatalogCollection,
 	CatalogStatus,
@@ -15,7 +16,9 @@ import type {
 	WAMediaUploadFunction
 } from '../Types'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString } from '../WABinary'
+import { describeError } from './describe-error'
 import { generateMessageIDV2 } from './generics'
+import type { ILogger } from './logger'
 import { getStream, getUrlFromDirectPath } from './messages-media'
 
 export const parseCatalogNode = (node: BinaryNode) => {
@@ -51,19 +54,19 @@ export type GraphQLCatalogResponse = {
 	} | null
 } | null
 
-/** Response of WAWebQueryProductCollectionsQuery (`xwa_product_catalog_get_collections`) */
-export type GraphQLCollectionsResponse = {
-	collections?:
-		| {
-				id: string
-				name?: string | null
-				status_info?: { status?: string | null; can_appeal?: boolean | string | null } | null
-				products?: GraphQLCatalogProduct[] | null
-		  }[]
-		| null
-} | null
+/** A collection returned by either catalog endpoint. */
+export type GraphQLCollection = {
+	id: string
+	name?: string | null
+	status_info?: { status?: string | null; can_appeal?: boolean | string | null } | null
+	products?: GraphQLCatalogProduct[] | null
+}
 
-const isTrue = (value: boolean | string | null | undefined) => value === true || value === 'true'
+/** Collections returned by the catalog list query. */
+export type GraphQLCollectionsResponse = { collections?: GraphQLCollection[] | null } | null
+
+const isTrue = (value: boolean | string | null | undefined) =>
+	value === true || value === 'true' || value === 'TRUE' || value === 'ISHIDDEN_TRUE'
 
 export const parseProductGraphQL = (product: GraphQLCatalogProduct): Product => {
 	const image = product.media?.images?.[0]
@@ -160,16 +163,19 @@ export const parseCatalogGraphQL = (response: GraphQLCatalogResponse) => {
 	}
 }
 
+/** Converts the collection shared by list and detail queries. */
+export const parseCollectionGraphQL = (collection: GraphQLCollection): CatalogCollection => ({
+	id: collection.id,
+	name: collection.name ?? '',
+	products: (collection.products ?? []).map(parseProductGraphQL),
+	status: {
+		status: collection.status_info?.status ?? '',
+		canAppeal: isTrue(collection.status_info?.can_appeal)
+	}
+})
+
 export const parseCollectionsGraphQL = (response: GraphQLCollectionsResponse) => ({
-	collections: (response?.collections ?? []).map<CatalogCollection>(collection => ({
-		id: collection.id,
-		name: collection.name ?? '',
-		products: (collection.products ?? []).map(parseProductGraphQL),
-		status: {
-			status: collection.status_info?.status ?? '',
-			canAppeal: isTrue(collection.status_info?.can_appeal)
-		}
-	}))
+	collections: (response?.collections ?? []).map(parseCollectionGraphQL)
 })
 
 export const parseCollectionsNode = (node: BinaryNode) => {
@@ -189,6 +195,116 @@ export const parseCollectionsNode = (node: BinaryNode) => {
 
 	return {
 		collections
+	}
+}
+
+/** Cart returned by WAWebBizGraphQLRefreshCartJobQuery. */
+export type GraphQLCart = {
+	price_details?: {
+		total_amount?: string | number
+		subtotal_amount?: string | number
+		currency?: string
+		price_status?: string
+	}
+	products?: {
+		id?: string
+		name?: string
+		price?: string | number
+		currency?: string
+		product_availability?: string
+		max_available?: number
+		sale_price?: { price?: string | number; start_date?: string; end_date?: string }
+		media?: { images?: { request_image_url?: string }[] }
+		variant_info?: GraphQLVariants
+	}[]
+}
+
+type GraphQLVariants = { variant_properties?: { name?: string; value?: string }[] }
+
+const variantProperties = (info?: GraphQLVariants) =>
+	info?.variant_properties?.flatMap(({ name, value }) =>
+		typeof name === 'string' && typeof value === 'string' ? [{ name, value }] : []
+	) ?? []
+
+/** Converts the product availability and price summary from a cart refresh. */
+export const parseCartGraphQL = (cart?: GraphQLCart) => {
+	if (!Array.isArray(cart?.products)) throw new Boom('Missing cart products', { statusCode: 502 })
+	const price = cart.price_details
+	return {
+		price: {
+			total: price?.total_amount?.toString(),
+			subtotal: price?.subtotal_amount?.toString(),
+			currency: price?.currency,
+			status: price?.price_status
+		},
+		products: cart.products.map(item => {
+			if (!item?.id) throw new Boom('Missing cart product ID', { statusCode: 502 })
+			const sale = item.sale_price
+			return {
+				id: item.id,
+				name: item.name ?? undefined,
+				price: item.price?.toString(),
+				currency: item.currency ?? undefined,
+				status: item.product_availability ?? undefined,
+				maxAvailable: item.max_available ?? undefined,
+				imageUrl: item.media?.images?.[0]?.request_image_url ?? undefined,
+				salePrice: sale
+					? { price: sale.price?.toString(), startDate: sale.start_date, endDate: sale.end_date }
+					: undefined,
+				properties: variantProperties(item.variant_info)
+			}
+		})
+	}
+}
+
+/** Response of WAWebBizQueryOrderJobQuery (`xwa_checkout_get_order_info`) */
+export type GraphQLOrderDetailsResponse = {
+	order?: {
+		creation_time_stamp?: string | number | null
+		products?:
+			| {
+					id: string
+					name?: string | null
+					price?: string | number | null
+					currency?: string | null
+					variant_info?: GraphQLVariants
+					quantity?: string | number | null
+					media?: { images?: { id?: string | null; request_image_url?: string | null }[] | null } | null
+			  }[]
+			| null
+		price_details?: {
+			subtotal_amount?: string | number | null
+			total_amount?: string | number | null
+			currency?: string | null
+		} | null
+	} | null
+} | null
+
+export const parseOrderDetailsGraphQL = (response: GraphQLOrderDetailsResponse): OrderDetails => {
+	const order = response?.order
+	if (!order) {
+		throw new Boom('Unexpected xwa_checkout_get_order_info response, order is missing', { statusCode: 500 })
+	}
+
+	return {
+		...(order.creation_time_stamp !== undefined &&
+			order.creation_time_stamp !== null && { createdAt: Number(order.creation_time_stamp) }),
+		price: {
+			...(order.price_details?.subtotal_amount !== undefined &&
+				order.price_details?.subtotal_amount !== null && { subtotal: Number(order.price_details.subtotal_amount) }),
+			total: Number(order.price_details?.total_amount ?? 0),
+			currency: order.price_details?.currency ?? ''
+		},
+		products: (order.products ?? []).map<OrderProduct>(product => ({
+			id: product.id,
+			name: product.name ?? '',
+			...(product.media?.images?.[0]?.id && { thumbnailId: product.media.images[0].id }),
+			...(product.variant_info?.variant_properties && { properties: variantProperties(product.variant_info) }),
+			imageUrl: product.media?.images?.[0]?.request_image_url ?? '',
+			price: Number(product.price ?? 0),
+			currency: product.currency ?? '',
+			quantity: Number(product.quantity ?? 0)
+		}))
 	}
 }
 
@@ -357,12 +473,13 @@ export const parseProductNode = (productNode: BinaryNode) => {
 export async function uploadingNecessaryImagesOfProduct<T extends ProductUpdate | ProductCreate>(
 	product: T,
 	waUploadToServer: WAMediaUploadFunction,
-	timeoutMs = 30_000
+	timeoutMs = 30_000,
+	logger?: ILogger
 ) {
 	product = {
 		...product,
 		images: product.images
-			? await uploadingNecessaryImages(product.images, waUploadToServer, timeoutMs)
+			? await uploadingNecessaryImages(product.images, waUploadToServer, timeoutMs, logger)
 			: product.images
 	}
 	return product
@@ -374,7 +491,8 @@ export async function uploadingNecessaryImagesOfProduct<T extends ProductUpdate 
 export const uploadingNecessaryImages = async (
 	images: WAMediaUpload[],
 	waUploadToServer: WAMediaUploadFunction,
-	timeoutMs = 30_000
+	timeoutMs = 30_000,
+	logger?: ILogger
 ) => {
 	const results = await Promise.all(
 		images.map<Promise<{ url: string }>>(async img => {
@@ -391,22 +509,34 @@ export const uploadingNecessaryImages = async (
 			const filePath = join(tmpdir(), 'img' + generateMessageIDV2())
 			const encFileWriteStream = createWriteStream(filePath)
 
-			for await (const block of stream) {
-				hasher.update(block)
-				encFileWriteStream.write(block)
+			try {
+				await pipeline(
+					stream,
+					async function* (source) {
+						for await (const block of source) {
+							hasher.update(block)
+							yield block
+						}
+					},
+					encFileWriteStream
+				)
+
+				const sha = hasher.digest('base64')
+
+				const { directPath } = await waUploadToServer(filePath, {
+					mediaType: 'product-catalog-image',
+					fileEncSha256B64: sha,
+					timeoutMs
+				})
+
+				return { url: getUrlFromDirectPath(directPath) }
+			} finally {
+				await fs.unlink(filePath).catch(err => {
+					if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+						logger?.warn({ err: describeError(err) }, 'failed to delete temp product image file')
+					}
+				})
 			}
-
-			const sha = hasher.digest('base64')
-
-			const { directPath } = await waUploadToServer(filePath, {
-				mediaType: 'product-catalog-image',
-				fileEncSha256B64: sha,
-				timeoutMs
-			})
-
-			await fs.unlink(filePath).catch(err => console.log('Error deleting temp file ', err))
-
-			return { url: getUrlFromDirectPath(directPath) }
 		})
 	)
 	return results

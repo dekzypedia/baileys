@@ -5,8 +5,10 @@ import { setImmediate } from 'node:timers/promises'
 import P from 'pino'
 import { proto } from '../../../WAProto/index.js'
 import type { AnyMessageContent, MediaConnInfo, WAMessageKey } from '../../Types'
+import { makeEventBuffer } from '../../Utils/event-buffer'
 import { unpadRandomMax16 } from '../../Utils/generics'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildBuffer } from '../../WABinary'
+import { uploadThroughFetch } from '../TestUtils/runtime'
 
 const me = '11111:1@s.whatsapp.net'
 const peer = '22222:0@s.whatsapp.net'
@@ -44,13 +46,13 @@ jest.unstable_mockModule('../../Socket/newsletter', () => ({
 			encryptGroupMessage: async ({ data }: { data: Uint8Array }) => ({ ciphertext: data })
 		},
 		serverProps: {},
-		ev: new EventEmitter(),
+		ev: makeEventBuffer(P({ level: 'silent' })),
 		ws: new EventEmitter(),
 		refreshMediaConn: async () => mediaConn,
 		registerSocketEndHandler,
 		registerConnectionEndHandler,
 		sendNode,
-		messageSecretStore: { remember: jest.fn(), get: async () => undefined }
+		messageSecretStore: { remember: jest.fn(), get: async () => undefined, finish: async () => {} }
 	})
 }))
 
@@ -58,10 +60,16 @@ const { DEFAULT_CONNECTION_CONFIG } = await import('../../Defaults')
 const { makeMessagesRecvSocket } = await import('../../Socket/messages-recv')
 const { downloadMediaMessage, getContentType, normalizeMessageContent } = await import('../../Utils/messages')
 
+/** The key as WhatsApp gets it: without `device` and the other fields that only Baileys has. */
+const toWire = (key: proto.IMessageKey) => {
+	const { remoteJid, fromMe, id } = key
+	return { remoteJid, fromMe, id }
+}
+
 describe('sending associated messages', () => {
 	let sock: ReturnType<typeof makeMessagesRecvSocket>
 	let fetchUpload: jest.SpiedFunction<typeof fetch>
-	let originalBunDescriptor: PropertyDescriptor | undefined
+	uploadThroughFetch()
 
 	const makeSocket = (defaultQueryTimeoutMs: number | undefined) =>
 		makeMessagesRecvSocket({
@@ -80,13 +88,11 @@ describe('sending associated messages', () => {
 
 	beforeEach(async () => {
 		sendNode.mockResolvedValue(undefined)
-		originalBunDescriptor = Object.getOwnPropertyDescriptor(process.versions, 'bun')
-		Object.defineProperty(process.versions, 'bun', { value: 'test-runtime', configurable: true })
 		fetchUpload = jest
 			.spyOn(globalThis, 'fetch')
 			.mockImplementation(async () => Response.json({ direct_path: '/test-media', handle: 'upload-handle' }))
 		sock = makeSocket(DEFAULT_CONNECTION_CONFIG.defaultQueryTimeoutMs)
-		await sock.userDevicesCache.set('11111', [])
+		await sock.userDevicesCache.set('11111@s.whatsapp.net', [])
 	})
 
 	afterEach(() => {
@@ -94,11 +100,6 @@ describe('sending associated messages', () => {
 		jest.resetAllMocks()
 		jest.restoreAllMocks()
 		jest.useRealTimers()
-		if (originalBunDescriptor) {
-			Object.defineProperty(process.versions, 'bun', originalBunDescriptor)
-		} else {
-			delete (process.versions as { bun?: string }).bun
-		}
 	})
 
 	it.each([
@@ -245,7 +246,7 @@ describe('sending associated messages', () => {
 		expect(Object.keys(inner!)).toEqual(['imageMessage'])
 		expect(child.messageContextInfo).toMatchObject({
 			messageSecret: expect.any(Uint8Array),
-			messageAssociation: { associationType: AssociationType.MEDIA_POLL, parentMessageKey: parent!.key }
+			messageAssociation: { associationType: AssociationType.MEDIA_POLL, parentMessageKey: toWire(parent!.key) }
 		})
 		expect(normalizeMessageContent(child)?.imageMessage).toMatchObject({ directPath: '/test-media', caption: 'Red' })
 		expect(getContentType(child)).toBe('pollCreationOptionImageMessage')
@@ -307,7 +308,7 @@ describe('sending associated messages', () => {
 		expect(explicit).toEqual(legacy)
 		expect(proto.MessageAssociation.decode(legacy!)).toMatchObject({
 			associationType: AssociationType.MEDIA_ALBUM,
-			parentMessageKey: parent
+			parentMessageKey: toWire(parent)
 		})
 	})
 
@@ -366,6 +367,7 @@ describe('sending associated messages', () => {
 		['HD', { text: 'text' }, 'image or video'],
 		['HD_IMAGE_DUAL_UPLOAD', { video: hd }, 'image'],
 		['ORIGINAL_IMAGE_DUAL_UPLOAD', { video: hd }, 'image'],
+		['AVIF_IMAGE_DUAL_UPLOAD', { video: hd }, 'image'],
 		['HD_VIDEO_DUAL_UPLOAD', { image: hd }, 'video'],
 		['HEVC_VIDEO_DUAL_UPLOAD', { image: hd }, 'video'],
 		['AV1_VIDEO_DUAL_UPLOAD', { image: hd }, 'video'],
