@@ -1,6 +1,5 @@
 import { Boom } from '@hapi/boom'
 import {
-	expandAppStateKeys,
 	generateContentMac,
 	generateIndexMac,
 	generatePatchMac as generateCorePatchMac,
@@ -15,7 +14,9 @@ import { proto } from 'protococktail'
  * collection from a snapshot.
  */
 export class LTHashMismatchError extends Error {
+	/** The collection that differs. */
 	readonly patchName: string
+	/** The version it was at. */
 	readonly version: number
 	constructor(patchName: string, version: number) {
 		super(`LTHash verification failed for patch "${patchName}" at version ${version}`)
@@ -27,7 +28,6 @@ export class LTHashMismatchError extends Error {
 
 import type {
 	BaileysEventEmitter,
-	Chat,
 	ChatModification,
 	ChatMutation,
 	ChatUpdate,
@@ -44,8 +44,19 @@ import {
 	LabelAssociationType,
 	type MessageLabelAssociation
 } from '../Types/LabelAssociation'
-import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, isJidGroup, jidNormalizedUser } from '../WABinary'
-import { emitAssignmentUpdate, parseAssignment } from './chat-assignment'
+import {
+	type BinaryNode,
+	getBinaryNodeChild,
+	getBinaryNodeChildren,
+	isHostedLidUser,
+	isHostedPnUser,
+	isJidGroup,
+	isLidUser,
+	isPnUser,
+	jidNormalizedUser
+} from '../WABinary'
+import { expandAppStateMutationKeys, ltHashSubtractThenAdd } from './app-state-native'
+import { chatJid, emitAssignmentUpdate, parseAssignment } from './chat-assignment'
 import { aesDecrypt, aesEncrypt, hmacSign } from './crypto'
 import { toNumber } from './generics'
 import {
@@ -56,28 +67,17 @@ import {
 	type SyncActionValueWithGroupHistoryToggle
 } from './group-history-toggle'
 import type { ILogger } from './logger'
-import { LT_HASH_ANTI_TAMPERING } from './lt-hash'
 import { downloadContentFromMessage } from './messages-media'
+import { normalizeStatusAudienceSetting } from './status-audience'
 import { emitSyncActionResults, processContactAction } from './sync-action-utils'
+import { normalizeStatusPoster } from './user-jid'
 
 type FetchAppStateSyncKey = (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>
 
+/** The changes in a collection, by the index of each one as JSON. */
 export type ChatMutationMap = { [index: string]: ChatMutation }
 
-const mutationKeys = (keydata: Uint8Array) => {
-	const keys = expandAppStateKeys(keydata)
-	try {
-		return {
-			indexKey: keys.indexKey,
-			valueEncryptionKey: keys.valueEncryptionKey,
-			valueMacKey: keys.valueMacKey,
-			snapshotMacKey: keys.snapshotMacKey,
-			patchMacKey: keys.patchMacKey
-		}
-	} finally {
-		keys.free()
-	}
-}
+const useNativeAppStateMac = Boolean(process.versions.bun)
 
 const generateMac = (
 	operation: proto.SyncdMutation.SyncdOperation,
@@ -111,6 +111,12 @@ const to64BitNetworkOrder = (e: number) => {
 
 type Mac = { indexMac: Uint8Array; valueMac: Uint8Array; operation: proto.SyncdMutation.SyncdOperation }
 
+/**
+ * Works out the new hash of a collection from the changes made to it.
+ *
+ * @param state - the collection's state before the changes
+ * @returns `mix()` to add a change, and `finish()` to get the new hash and index
+ */
 export const makeLtHashGenerator = ({ indexValueMap, hash }: Pick<LTHashState, 'hash' | 'indexValueMap'>) => {
 	indexValueMap = { ...indexValueMap }
 	const addBuffs: Uint8Array[] = []
@@ -141,7 +147,7 @@ export const makeLtHashGenerator = ({ indexValueMap, hash }: Pick<LTHashState, '
 			}
 		},
 		finish: () => {
-			const result = LT_HASH_ANTI_TAMPERING.subtractThenAdd(hash, subBuffs, addBuffs)
+			const result = ltHashSubtractThenAdd(hash, subBuffs, addBuffs)
 
 			return {
 				hash: Buffer.from(result),
@@ -167,8 +173,19 @@ const generatePatchMac = (
 	return hmacSign(total, key)
 }
 
+/**
+ * Makes the state of a collection that was never synced.
+ *
+ * @returns the state, at version 0
+ */
 export const newLTHashState = (): LTHashState => ({ version: 0, hash: Buffer.alloc(128), indexValueMap: {} })
 
+/**
+ * Sets the version of a stored state to 0 if it isn't a number. Changes the state itself.
+ *
+ * @param state - the state
+ * @returns the same state
+ */
 export const ensureLTHashStateVersion = (state: LTHashState): LTHashState => {
 	if (typeof state.version !== 'number' || isNaN(state.version)) {
 		state.version = 0
@@ -177,12 +194,16 @@ export const ensureLTHashStateVersion = (state: LTHashState): LTHashState => {
 	return state
 }
 
+/** How many times Baileys tries to sync a collection before it gives up. */
 export const MAX_SYNC_ATTEMPTS = 2
 
 /**
  * Check if an error is a missing app state sync key.
  * WA Web treats these as "Blocked" (waits for key arrival), not fatal.
  * In Baileys we retry with a snapshot which may use a different key.
+ *
+ * @param error - the error
+ * @returns whether a key is missing
  */
 export const isMissingKeyError = (error: any): boolean => {
 	return error?.data?.isMissingKey === true
@@ -192,17 +213,37 @@ export const isMissingKeyError = (error: any): boolean => {
  * Determines if an app state sync error is unrecoverable.
  * TypeError indicates a WASM crash; otherwise we give up after MAX_SYNC_ATTEMPTS.
  * Missing keys are NOT checked here — they are handled separately as "Blocked".
+ *
+ * @param error - the error
+ * @param attempts - how many times it was tried
+ * @returns whether to give up
  */
 export const isAppStateSyncIrrecoverable = (error: any, attempts: number): boolean => {
 	return attempts >= MAX_SYNC_ATTEMPTS || error?.name === 'TypeError'
 }
 
+/**
+ * Encrypts one or more changes to a collection so they can be sent.
+ *
+ * @param patchCreate - the change, or several changes to the same collection that must apply together
+ * @param myAppStateKeyId - the ID of the key to use, `myAppStateKeyId` of the credentials
+ * @param state - the collection's state
+ * @param getAppStateSyncKey - finds a key by its ID
+ * @returns the encrypted patch, and the state after it
+ * @throws `Boom` if the key is missing. See {@link isMissingKeyError}
+ */
 export const encodeSyncdPatch = async (
-	{ type, index, syncAction, apiVersion, operation }: WAPatchCreate,
+	patchCreate: WAPatchCreate | WAPatchCreate[],
 	myAppStateKeyId: string,
 	state: LTHashState,
 	getAppStateSyncKey: FetchAppStateSyncKey
 ) => {
+	const changes = Array.isArray(patchCreate) ? patchCreate : [patchCreate]
+	const type = changes[0]?.type
+	if (!type || changes.some(change => change.type !== type)) {
+		throw new Boom('A patch needs one or more changes to the same collection', { statusCode: 400 })
+	}
+
 	const key = !!myAppStateKeyId ? await getAppStateSyncKey(myAppStateKeyId) : undefined
 	if (!key) {
 		throw new Boom(`myAppStateKey ("${myAppStateKeyId}") not present`, { data: { isMissingKey: true } })
@@ -212,58 +253,89 @@ export const encodeSyncdPatch = async (
 
 	state = { ...state, indexValueMap: { ...state.indexValueMap } }
 
-	const indexBuffer = Buffer.from(JSON.stringify(index))
-	const encoded = encodeSyncActionData({
-		index: indexBuffer,
-		value: syncAction,
-		padding: new Uint8Array(0),
-		version: apiVersion
-	})
-
-	const keyValue = mutationKeys(key.keyData!)
-
-	const encValue = aesEncrypt(encoded, keyValue.valueEncryptionKey)
-	const valueMac = generateContentMac(
-		operation === proto.SyncdMutation.SyncdOperation.SET ? 1 : 2,
-		encValue,
-		encKeyId,
-		keyValue.valueMacKey
-	)
-	const indexMac = generateIndexMac(indexBuffer, keyValue.indexKey)
-
-	// update LT hash
+	const keyValue = expandAppStateMutationKeys(key.keyData!)
 	const generator = makeLtHashGenerator(state)
-	generator.mix({ indexMac, valueMac, operation })
+	const valueMacs: Uint8Array[] = []
+	const mutations: proto.ISyncdMutation[] = []
+
+	for (const { index, syncAction, apiVersion, operation } of changes) {
+		const indexBuffer = Buffer.from(JSON.stringify(index))
+		const encoded = encodeSyncActionData({
+			index: indexBuffer,
+			value: syncAction,
+			padding: new Uint8Array(0),
+			version: apiVersion
+		})
+
+		const encValue = aesEncrypt(encoded, keyValue.valueEncryptionKey)
+		const valueMac =
+			useNativeAppStateMac && encKeyId.length < 255
+				? new Uint8Array(generateMac(operation, encValue, encKeyId, keyValue.valueMacKey))
+				: generateContentMac(
+						operation === proto.SyncdMutation.SyncdOperation.SET ? 1 : 2,
+						encValue,
+						encKeyId,
+						keyValue.valueMacKey
+					)
+		const indexMac = useNativeAppStateMac
+			? new Uint8Array(hmacSign(indexBuffer, keyValue.indexKey))
+			: generateIndexMac(indexBuffer, keyValue.indexKey)
+
+		// update LT hash
+		generator.mix({ indexMac, valueMac, operation })
+		valueMacs.push(valueMac)
+		mutations.push({
+			operation: operation,
+			record: {
+				index: {
+					blob: indexMac
+				},
+				value: {
+					blob: Buffer.concat([encValue, valueMac])
+				},
+				keyId: { id: encKeyId }
+			}
+		})
+	}
+
 	Object.assign(state, generator.finish())
 
 	state.version += 1
 
 	const version = BigInt(state.version)
-	const snapshotMac = generateCoreSnapshotMac(state.hash, version, type, keyValue.snapshotMacKey)
+	const useNativePatchMac =
+		useNativeAppStateMac &&
+		state.hash instanceof Uint8Array &&
+		state.hash.length === 128 &&
+		Number.isInteger(state.version) &&
+		state.version >= 0 &&
+		state.version <= 0xffffffff
+	const snapshotMac = useNativePatchMac
+		? new Uint8Array(generateSnapshotMac(state.hash, state.version, type, keyValue.snapshotMacKey))
+		: generateCoreSnapshotMac(state.hash, version, type, keyValue.snapshotMacKey)
 
 	const patch: proto.ISyncdPatch = {
-		patchMac: generateCorePatchMac(snapshotMac, [valueMac], version, type, keyValue.patchMacKey),
+		patchMac: useNativePatchMac
+			? new Uint8Array(generatePatchMac(snapshotMac, valueMacs, state.version, type, keyValue.patchMacKey))
+			: generateCorePatchMac(snapshotMac, valueMacs, version, type, keyValue.patchMacKey),
 		snapshotMac: snapshotMac,
 		keyId: { id: encKeyId },
-		mutations: [
-			{
-				operation: operation,
-				record: {
-					index: {
-						blob: indexMac
-					},
-					value: {
-						blob: Buffer.concat([encValue, valueMac])
-					},
-					keyId: { id: encKeyId }
-				}
-			}
-		]
+		mutations
 	}
 
 	return { patch, state }
 }
 
+/**
+ * Decrypts a list of changes.
+ *
+ * @param msgMutations - the changes
+ * @param initialState - the collection's state before them
+ * @param getAppStateSyncKey - finds a key by its ID
+ * @param onMutation - gets each decrypted change
+ * @param validateMacs - check the signature of each change
+ * @returns the new hash and index
+ */
 export const decodeSyncdMutations = async (
 	msgMutations: (proto.ISyncdMutation | proto.ISyncdRecord)[],
 	initialState: LTHashState,
@@ -272,7 +344,7 @@ export const decodeSyncdMutations = async (
 	validateMacs: boolean
 ) => {
 	const ltGenerator = makeLtHashGenerator(initialState)
-	const derivedKeyCache = new Map<string, ReturnType<typeof mutationKeys>>()
+	const derivedKeyCache = new Map<string, ReturnType<typeof expandAppStateMutationKeys>>()
 
 	// indexKey used to HMAC sign record.index.blob
 	// valueEncryptionKey used to AES-256-CBC encrypt record.value.blob[0:-32]
@@ -284,7 +356,7 @@ export const decodeSyncdMutations = async (
 		const record =
 			'record' in msgMutation && !!msgMutation.record ? msgMutation.record : (msgMutation as proto.ISyncdRecord)
 
-		let key: ReturnType<typeof mutationKeys>
+		let key: ReturnType<typeof expandAppStateMutationKeys>
 		try {
 			key = await getKey(record.keyId!.id!)
 		} catch (err) {
@@ -365,12 +437,24 @@ export const decodeSyncdMutations = async (
 			})
 		}
 
-		const keys = mutationKeys(keyEnc.keyData!)
+		const keys = expandAppStateMutationKeys(keyEnc.keyData!)
 		derivedKeyCache.set(base64Key, keys)
 		return keys
 	}
 }
 
+/**
+ * Decrypts a patch, which is one version of a collection.
+ *
+ * @param msg - the patch
+ * @param name - the collection
+ * @param initialState - the collection's state before it
+ * @param getAppStateSyncKey - finds a key by its ID
+ * @param onMutation - gets each decrypted change
+ * @param validateMacs - check the signatures
+ * @returns the new hash and index
+ * @throws `Boom` if a key is missing or the signature is wrong
+ */
 export const decodeSyncdPatch = async (
 	msg: proto.ISyncdPatch,
 	name: WAPatchName,
@@ -386,7 +470,7 @@ export const decodeSyncdPatch = async (
 			throw new Boom(`failed to find key "${base64Key}" to decode patch`, { data: { isMissingKey: true, msg } })
 		}
 
-		const mainKey = mutationKeys(mainKeyObj.keyData!)
+		const mainKey = expandAppStateMutationKeys(mainKeyObj.keyData!)
 		const mutationmacs = msg.mutations!.map(mutation => mutation.record!.value!.blob!.slice(-32))
 
 		const patchMac = generatePatchMac(
@@ -406,20 +490,13 @@ export const decodeSyncdPatch = async (
 }
 
 /**
- * Decode the `<sync>` IQ result returned by the app-state-sync endpoint.
- * When a collection's mutations are too large to fit inline, they're
- * carried as an `ExternalBlobReference`; we fetch the blob via
- * `downloadExternalBlob` — which in turn calls
- * `downloadContentFromMessage` to hit the WhatsApp media CDN.
+ * Reads WhatsApp's answer to a request to sync the app state, and downloads the snapshots in it.
  *
- * `host` is the optional per-socket media-CDN hostname (from
- * `sock.getMediaHost()`). Passing it threads through to the download so
- * we hit the correct shard for this socket's region; omit it and the
- * download falls back to `DEF_MEDIA_HOST` (`mmg.whatsapp.net`) which
- * may 400 on regions WhatsApp routed to a different host.
- *
- * @returns The collections in the response. Each collection's `snapshot`
- * is `undefined` when the response has no snapshot content for it.
+ * @param result - the answer
+ * @param options - options for the downloads
+ * @param host - the server to download from, `sock.getMediaHost()`. Without it, {@link DEF_MEDIA_HOST} is used,
+ * which may not work in every region
+ * @returns the patches of each collection, whether there are more, and the snapshot, if it has one
  */
 export const extractSyncdPatches = async (result: BinaryNode, options: RequestInit, host?: string) => {
 	const syncNode = getBinaryNodeChild(result, 'sync')
@@ -473,6 +550,14 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 	return final
 }
 
+/**
+ * Downloads and decrypts app state that is too large to be sent in a stanza.
+ *
+ * @param blob - where it is
+ * @param options - options for the download
+ * @param host - the server to download from
+ * @returns the bytes
+ */
 export const downloadExternalBlob = async (blob: proto.IExternalBlobReference, options: RequestInit, host?: string) => {
 	const stream = await downloadContentFromMessage(blob, 'md-app-state', { options, host })
 	const bufferArray: Buffer[] = []
@@ -483,6 +568,14 @@ export const downloadExternalBlob = async (blob: proto.IExternalBlobReference, o
 	return Buffer.concat(bufferArray)
 }
 
+/**
+ * Downloads the changes of a patch that is too large to be sent in a stanza.
+ *
+ * @param blob - where it is
+ * @param options - options for the download
+ * @param host - the server to download from
+ * @returns the changes, still encrypted
+ */
 export const downloadExternalPatch = async (
 	blob: proto.IExternalBlobReference,
 	options: RequestInit,
@@ -493,6 +586,18 @@ export const downloadExternalPatch = async (
 	return syncData
 }
 
+/**
+ * Decrypts a snapshot, which is a whole collection.
+ *
+ * @param name - the collection
+ * @param snapshot - the snapshot
+ * @param getAppStateSyncKey - finds a key by its ID
+ * @param minimumVersionNumber - return the changes only if the snapshot is newer than this version
+ * @param validateMacs - check the signatures
+ * @param logger - gets a warning when the snapshot's hash is wrong
+ * @returns the new state and the changes
+ * @throws `Boom` if a key is missing
+ */
 export const decodeSyncdSnapshot = async (
 	name: WAPatchName,
 	snapshot: proto.ISyncdSnapshot,
@@ -529,7 +634,7 @@ export const decodeSyncdSnapshot = async (
 			throw new Boom(`failed to find key "${base64Key}" to decode mutation`, { data: { isMissingKey: true } })
 		}
 
-		const result = mutationKeys(keyEnc.keyData!)
+		const result = expandAppStateMutationKeys(keyEnc.keyData!)
 		const computedSnapshotMac = generateSnapshotMac(newState.hash, newState.version, name, result.snapshotMacKey)
 		if (Buffer.compare(snapshot.mac!, computedSnapshotMac) !== 0) {
 			// LTHash verification may fail when decodeSyncdMutations skipped undecryptable
@@ -550,6 +655,21 @@ export const decodeSyncdSnapshot = async (
 	}
 }
 
+/**
+ * Decrypts the patches of a collection in order. A patch that can't be read is skipped.
+ *
+ * @param name - the collection
+ * @param syncds - the patches
+ * @param initial - the collection's state before them
+ * @param getAppStateSyncKey - finds a key by its ID
+ * @param options - options for the downloads
+ * @param minimumVersionNumber - return only the changes newer than this version
+ * @param logger - gets a warning for a patch that is skipped
+ * @param validateMacs - check the signatures
+ * @param host - the server to download from
+ * @returns the new state and the changes
+ * @throws {@link LTHashMismatchError} if the hash is wrong, or `Boom` if a key is missing
+ */
 export const decodePatches = async (
 	name: WAPatchName,
 	syncds: proto.ISyncdPatch[],
@@ -613,7 +733,7 @@ export const decodePatches = async (
 				throw new Boom(`failed to find key "${base64Key}" to decode mutation`, { data: { isMissingKey: true } })
 			}
 
-			const result = mutationKeys(keyEnc.keyData!)
+			const result = expandAppStateMutationKeys(keyEnc.keyData!)
 			const computedSnapshotMac = generateSnapshotMac(newState.hash, newState.version, name, result.snapshotMacKey)
 			if (Buffer.compare(snapshotMac!, computedSnapshotMac) !== 0) {
 				logger?.warn(
@@ -631,14 +751,33 @@ export const decodePatches = async (
 	return { state: newState, mutationMap }
 }
 
+/**
+ * WAWebSyncdUtils.extractParticipantForSync: the sender of someone else's message in a group.
+ * WhatsApp Web ignores the action without it.
+ */
+const getSyncParticipant = (jid: string, key: { fromMe?: boolean | null; participant?: string | null }) => {
+	const isUserChat = isPnUser(jid) || isLidUser(jid) || isHostedPnUser(jid) || isHostedLidUser(jid)
+	return (!isUserChat && !key.fromMe && jidNormalizedUser(key.participant || undefined)) || '0'
+}
+
+/**
+ * Turns what you pass to `chatModify()` into a change to the app state.
+ *
+ * @param mod - the change to the chat
+ * @param jid - the chat
+ * @returns the change, ready for {@link encodeSyncdPatch}
+ * @throws `Boom` if the change isn't supported
+ */
 export const chatModificationToAppPatch = (mod: ChatModification, jid: string) => {
 	const OP = proto.SyncdMutation.SyncdOperation
 	const getMessageRange = (lastMessages: LastMessageList) => {
 		let messageRange: proto.SyncActionValue.ISyncActionMessageRange
 		if (Array.isArray(lastMessages)) {
-			const lastMsg = lastMessages[lastMessages.length - 1]
 			messageRange = {
-				lastMessageTimestamp: lastMsg?.messageTimestamp,
+				// callers pass them in either order
+				lastMessageTimestamp: lastMessages.length
+					? lastMessages.reduce((last, m) => Math.max(last, toNumber(m.messageTimestamp)), 0)
+					: undefined,
 				messages: lastMessages?.length
 					? lastMessages.map(m => {
 							if (!m.key?.id || !m.key?.remoteJid) {
@@ -653,11 +792,8 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 								throw new Boom('Missing timestamp in last message list', { statusCode: 400, data: m })
 							}
 
-							if (m.key.participant) {
-								m.key.participant = jidNormalizedUser(m.key.participant)
-							}
-
-							return m
+							const participant = m.key.participant ? jidNormalizedUser(m.key.participant) : m.key.participant
+							return { key: { ...m.key, participant }, timestamp: m.messageTimestamp }
 						})
 					: undefined
 			}
@@ -717,7 +853,7 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 					messageTimestamp: timestamp
 				}
 			},
-			index: ['deleteMessageForMe', jid, key.id!, key.fromMe ? '1' : '0', '0'],
+			index: ['deleteMessageForMe', jid, key.id!, key.fromMe ? '1' : '0', getSyncParticipant(jid, key)],
 			type: 'regular_high',
 			apiVersion: 3,
 			operation: OP.SET
@@ -729,7 +865,8 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 					messageRange: getMessageRange(mod.lastMessages)
 				}
 			},
-			index: ['clearChat', jid, '1' /*the option here is 0 when keep starred messages is enabled*/, '0'],
+			// WAWebClearChatSync: index is ['clearChat', jid, deleteStarred ? '1' : '0', deleteMedia ? '1' : '0']
+			index: ['clearChat', jid, mod.keepStarred ? '0' : '1', '0'],
 			type: 'regular_high',
 			apiVersion: 6,
 			operation: OP.SET
@@ -766,6 +903,27 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			apiVersion: 8,
 			operation: OP.SET
 		}
+	} else if ('statusMute' in mod) {
+		const id = normalizeStatusPoster(jid)
+		if (!id || typeof mod.statusMute !== 'boolean') throw new Boom('Invalid status mute setting', { statusCode: 400 })
+		patch = {
+			syncAction: { userStatusMuteAction: { muted: mod.statusMute } },
+			index: ['userStatusMute', id],
+			type: 'regular_high',
+			apiVersion: 7,
+			operation: OP.SET
+		}
+	} else if ('statusAudience' in mod) {
+		// WAWebStatusPrivacySettingSync
+		patch = {
+			syncAction: {
+				statusPrivacy: normalizeStatusAudienceSetting(mod.statusAudience)
+			},
+			index: ['status_privacy'],
+			type: 'regular_high',
+			apiVersion: 7,
+			operation: OP.SET
+		}
 	} else if ('star' in mod) {
 		const key = mod.star.messages[0]!
 		patch = {
@@ -774,8 +932,9 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 					starred: !!mod.star.star
 				}
 			},
-			index: ['star', jid, key.id, key.fromMe ? '1' : '0', '0'],
-			type: 'regular_low',
+			index: ['star', jid, key.id, key.fromMe ? '1' : '0', getSyncParticipant(jid, key)],
+			// WAWebStarMessageSync uses CollectionName.RegularHigh
+			type: 'regular_high',
 			apiVersion: 2,
 			operation: OP.SET
 		}
@@ -807,9 +966,10 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 		patch = {
 			syncAction: {
 				quickReplyAction: {
-					count: 0,
+					count: mod.quickReply.count ?? 0,
 					deleted: mod.quickReply.deleted || false,
-					keywords: [],
+					keywords: mod.quickReply.keywords ?? [],
+					associatedLabelIds: mod.quickReply.associatedLabelIds ?? [],
 					message: mod.quickReply.message || '',
 					shortcut: mod.quickReply.shortcut || ''
 				}
@@ -835,6 +995,10 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 					name: mod.addLabel.name,
 					color: mod.addLabel.color,
 					predefinedId: mod.addLabel.predefinedId,
+					...(!mod.addLabel.deleted && {
+						type: mod.addLabel.type,
+						isActive: mod.addLabel.isActive
+					}),
 					deleted: mod.addLabel.deleted
 				}
 			},
@@ -921,32 +1085,113 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 	return patch
 }
 
+/**
+ * The condition for a change from the first sync. It can wait for its chat as long as the socket lives, one for every
+ * chat with a setting, so it keeps the time from the message range and not the range.
+ */
+const getChatUpdateConditional = (
+	id: string,
+	msgRange?: proto.SyncActionValue.ISyncActionMessageRange | null
+): ChatUpdate['conditional'] => {
+	const changedAt = msgRange
+		? Number(msgRange.lastMessageTimestamp || msgRange.lastSystemMessageTimestamp || 0)
+		: undefined
+	return data => {
+		const chat = data.historySets.chats[id] || data.chatUpserts[id]
+		// a chat with a newer message than the change has it already
+		if (chat) return changedAt === undefined || changedAt >= Number(chat.lastMessageRecvTimestamp || 0)
+	}
+}
+
+/**
+ * Emits the events for a decrypted change, such as `chats.update` or `contacts.upsert`.
+ *
+ * @param syncAction - the change
+ * @param ev - the event emitter
+ * @param me - your own account
+ * @param initialSyncOpts - set during the first sync
+ * @param logger - gets each change
+ * @param statusAliases - alternate identities known for status posters in this batch
+ */
 export const processSyncAction = (
 	syncAction: ChatMutation,
 	ev: CoreEventSink,
 	me: Contact,
 	initialSyncOpts?: InitialAppStateSyncOptions,
-	logger?: ILogger
+	logger?: ILogger,
+	statusAliases?: ReadonlyMap<string, string>
 ) => {
 	const isInitialSync = !!initialSyncOpts
 	const accountSettings = initialSyncOpts?.accountSettings
 
-	logger?.trace({ syncAction, initialSync: !!initialSyncOpts }, 'processing sync action')
+	logger?.trace({ operation: syncAction.operation, initialSync: isInitialSync }, 'processing sync action')
 
 	const {
 		syncAction: { value: action },
 		index: [type, id, msgId, fromMe]
 	} = syncAction
 
+	if (type === 'nct_salt_sync') {
+		const salt = action?.nctSaltSyncAction?.salt
+		if (syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE) {
+			ev.emit('creds.update', { nctSalt: undefined })
+		} else if (salt?.length) {
+			ev.emit('creds.update', { nctSalt: Buffer.from(salt) })
+		}
+
+		return
+	}
+
+	// WAWebLabelSublistSync removes membership by index, without a value.
+	if (type === 'label_sublist') {
+		const predefinedId = Number(id)
+		const chatId = syncAction.index[2]
+		// the index is parsed JSON, so its parts can have any type
+		if (typeof id !== 'string' || !id.trim() || !Number.isSafeInteger(predefinedId) || !chatId || !chatJid(chatId))
+			return
+		const subListId = action?.labelSublistAction?.subListId
+		if (syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE) {
+			;(ev as BaileysEventEmitter).emit('labels.sublist', { type: 'remove', predefinedId, chatId })
+		} else if (typeof subListId === 'number') {
+			;(ev as BaileysEventEmitter).emit('labels.sublist', { type: 'set', predefinedId, chatId, subListId })
+		}
+
+		return
+	}
+
+	// A REMOVE retracts the mutation at this index, so the retracted action must
+	// not be applied again here. WA Web acts on contact removals and reports the
+	// others as unsupported; a label is unassigned with a SET whose `labeled` is false.
+	if (
+		syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE &&
+		type !== 'deviceAgent' &&
+		type !== 'agentChatAssignment'
+	) {
+		if (type === 'contact' && id) {
+			ev.emit('contacts.update', [{ id, name: undefined, notify: undefined }])
+		} else if (type === 'lid_contact' && id) {
+			ev.emit('contacts.update', [{ id, name: undefined }])
+		}
+
+		return
+	}
+
 	if (type === 'deviceAgent' || type === 'agentChatAssignment') {
 		const update = parseAssignment(syncAction, me)
 		if (update) emitAssignmentUpdate(ev as BaileysEventEmitter, update)
+	} else if (type === 'userStatusMute') {
+		const poster = normalizeStatusPoster(id)
+		const muted = action?.userStatusMuteAction?.muted
+		if (poster && typeof muted === 'boolean') {
+			const idAlt = statusAliases?.get(poster)
+			;(ev as BaileysEventEmitter).emit('status-mute.update', { id: poster, ...(idAlt ? { idAlt } : {}), muted })
+		}
 	} else if (action?.muteAction) {
 		ev.emit('chats.update', [
 			{
 				id,
 				muteEndTime: action.muteAction?.muted ? toNumber(action.muteAction.muteEndTimestamp) : null,
-				conditional: getChatUpdateConditional(id!, undefined)
+				conditional: isInitialSync ? getChatUpdateConditional(id!) : undefined
 			}
 		])
 	} else if (action?.archiveChatAction || type === 'archive' || type === 'unarchive') {
@@ -975,7 +1220,7 @@ export const processSyncAction = (
 			{
 				id,
 				archived: isArchived,
-				conditional: getChatUpdateConditional(id!, msgRange)
+				conditional: isInitialSync ? getChatUpdateConditional(id!, msgRange) : undefined
 			}
 		])
 	} else if (action?.markChatAsReadAction) {
@@ -989,7 +1234,7 @@ export const processSyncAction = (
 			{
 				id,
 				unreadCount: isNullUpdate ? null : !!markReadAction?.read ? 0 : -1,
-				conditional: getChatUpdateConditional(id!, markReadAction?.messageRange)
+				conditional: isInitialSync ? getChatUpdateConditional(id!, markReadAction?.messageRange) : undefined
 			}
 		])
 	} else if (action?.deleteMessageForMeAction || type === 'deleteMessageForMe') {
@@ -1015,7 +1260,9 @@ export const processSyncAction = (
 			{
 				id,
 				pinned: action.pinAction?.pinned ? toNumber(action.timestamp) : null,
-				conditional: getChatUpdateConditional(id!, undefined)
+				// a pinned chat is never archived (WAWebPinChatSync.applyUpdates)
+				...(action.pinAction?.pinned ? { archived: false } : {}),
+				conditional: isInitialSync ? getChatUpdateConditional(id!) : undefined
 			}
 		])
 	} else if (action?.unarchiveChatsSetting) {
@@ -1042,15 +1289,36 @@ export const processSyncAction = (
 		if (!isInitialSync) {
 			ev.emit('chats.delete', [id!])
 		}
+	} else if (action?.clearChatAction || type === 'clearChat') {
+		// WAWebClearChatSync: the index holds deleteStarred, and a clear without a message range is malformed
+		const messageRange = action?.clearChatAction?.messageRange
+		if (!id || !messageRange) {
+			logger?.debug({ id }, 'ignoring malformed chat clear')
+		} else if (!isInitialSync) {
+			;(ev as BaileysEventEmitter).emit('chats.clear', { id, keepStarred: msgId !== '1', messageRange })
+		}
 	} else if (action?.labelEditAction) {
-		const { name, color, deleted, predefinedId } = action.labelEditAction
+		const {
+			name,
+			color,
+			deleted,
+			predefinedId,
+			type: listType,
+			isActive,
+			isImmutable,
+			orderIndex
+		} = action.labelEditAction
 
 		ev.emit('labels.edit', {
 			id: id!,
 			name: name!,
 			color: color!,
 			deleted: deleted!,
-			predefinedId: predefinedId ? String(predefinedId) : undefined
+			predefinedId: predefinedId ? String(predefinedId) : undefined,
+			type: listType ?? undefined,
+			isActive: isActive ?? undefined,
+			isImmutable: isImmutable ?? undefined,
+			orderIndex: orderIndex ?? undefined
 		})
 	} else if (action?.labelAssociationAction) {
 		ev.emit('labels.association', {
@@ -1093,7 +1361,7 @@ export const processSyncAction = (
 				{
 					id,
 					groupHistoryToggle: mode === GroupHistoryToggleMode.ON,
-					conditional: getChatUpdateConditional(id, undefined)
+					conditional: isInitialSync ? getChatUpdateConditional(id) : undefined
 				}
 			])
 		} else {
@@ -1101,6 +1369,62 @@ export const processSyncAction = (
 		}
 	} else if (action?.lockChatAction) {
 		ev.emit('chats.lock', { id: id!, locked: !!action.lockChatAction.locked })
+	} else if (action?.chatLockSettings) {
+		// WAWebChatLockSettingsSync. The secret code itself (a hash and its salt) is not passed on
+		const { hideLockedChats, secretCode } = action.chatLockSettings
+		if (typeof hideLockedChats === 'boolean') {
+			;(ev as BaileysEventEmitter).emit('chats.lock-settings', { hideLockedChats, hasSecretCode: !!secretCode })
+		} else {
+			logger?.debug('ignoring malformed chat lock settings')
+		}
+	} else if (type === 'note_edit' && id && action?.noteEditAction) {
+		const note = action.noteEditAction
+		if (note.deleted) {
+			;(ev as BaileysEventEmitter).emit('chat-notes.update', { id, deleted: true })
+		} else if (
+			typeof note.type === 'number' &&
+			note.chatJid &&
+			chatJid(note.chatJid) &&
+			(isLidUser(note.chatJid) || isPnUser(note.chatJid))
+		) {
+			;(ev as BaileysEventEmitter).emit('chat-notes.update', {
+				id,
+				deleted: false,
+				type: note.type === proto.SyncActionValue.NoteEditAction.NoteType.UNSTRUCTURED ? 'unstructured' : 'structured',
+				chatJid: note.chatJid,
+				content: note.unstructuredContent ?? '',
+				createdAt: note.createdAt !== undefined && note.createdAt !== null ? toNumber(note.createdAt) : undefined,
+				modifiedAt: action.timestamp !== undefined && action.timestamp !== null ? toNumber(action.timestamp) : undefined
+			})
+		}
+	} else if (type === 'label_reordering') {
+		const sortedLabelIds = action?.labelReorderingAction?.sortedLabelIds
+		if (sortedLabelIds?.length) {
+			;(ev as BaileysEventEmitter).emit('labels.reorder', { sortedLabelIds: [...sortedLabelIds] })
+		}
+	} else if (type === 'call_log' && action?.callLogAction?.callLogRecord) {
+		;(ev as BaileysEventEmitter).emit('call-log.sync', { record: action.callLogAction.callLogRecord })
+	} else if (type === 'favoriteSticker' && id && typeof action?.stickerAction?.isFavorite === 'boolean') {
+		;(ev as BaileysEventEmitter).emit('stickers.favorite', {
+			fileSha256: id,
+			isFavorite: action.stickerAction.isFavorite,
+			sticker: action.stickerAction
+		})
+	} else if (type === 'removeRecentSticker' && id) {
+		const ts = action?.removeRecentStickerAction?.lastStickerSentTs
+		;(ev as BaileysEventEmitter).emit('stickers.remove-recent', {
+			fileSha256: id,
+			lastStickerSentTs: ts !== undefined && ts !== null ? toNumber(ts) : undefined
+		})
+	} else if (type === 'quick_reply') {
+		const reply = action?.quickReplyAction
+		if (id && reply && (reply.deleted || (reply.shortcut && reply.message))) {
+			;(ev as BaileysEventEmitter).emit('quick-replies.update', { id, deleted: !!reply.deleted, action: reply })
+		}
+	} else if (action?.favoritesAction) {
+		// WAWebFavoritesSync: every change carries the whole list
+		const ids = (action.favoritesAction.favorites ?? []).flatMap(favorite => favorite.id || [])
+		;(ev as BaileysEventEmitter).emit('favorites.update', { ids })
 	} else if (action?.privacySettingDisableLinkPreviewsAction) {
 		ev.emit('settings.update', {
 			setting: 'disableLinkPreviews',
@@ -1130,30 +1454,14 @@ export const processSyncAction = (
 			setting: 'channelsPersonalisedRecommendation',
 			value: action.privacySettingChannelsPersonalisedRecommendationAction
 		})
-	} else {
-		logger?.debug({ syncAction, id }, 'unprocessable update')
-	}
-
-	function getChatUpdateConditional(
-		id: string,
-		msgRange: proto.SyncActionValue.ISyncActionMessageRange | null | undefined
-	): ChatUpdate['conditional'] {
-		return isInitialSync
-			? data => {
-					const chat = data.historySets.chats[id] || data.chatUpserts[id]
-					if (chat) {
-						return msgRange ? isValidPatchBasedOnMessageRange(chat, msgRange) : true
-					}
-				}
-			: undefined
-	}
-
-	function isValidPatchBasedOnMessageRange(
-		chat: Chat,
-		msgRange: proto.SyncActionValue.ISyncActionMessageRange | null | undefined
+	} else if (
+		action?.sharedDeviceSecretAction ||
+		action?.hatchCvmSecretAction ||
+		action?.wasaRootSecretAction ||
+		action?.nctSaltSyncAction
 	) {
-		const lastMsgTimestamp = Number(msgRange?.lastMessageTimestamp || msgRange?.lastSystemMessageTimestamp || 0)
-		const chatLastMsgTimestamp = Number(chat?.lastMessageRecvTimestamp || 0)
-		return lastMsgTimestamp >= chatLastMsgTimestamp
+		// Internal device/account secrets must never be emitted in plain form or dumped as unprocessable.
+	} else {
+		logger?.debug({ operation: syncAction.operation }, 'unprocessable update')
 	}
 }

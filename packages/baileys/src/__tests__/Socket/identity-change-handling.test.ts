@@ -46,6 +46,13 @@ describe('Identity Change Handling', () => {
 		}
 	}
 
+	it('keeps the NodeCache API on the public identity change context', () => {
+		const cache: NodeCache<boolean> = createContext().debounceCache
+		const parameter: Parameters<typeof handleIdentityChange>[1]['debounceCache'] = cache
+		expect(cache.set(mockMeId, true)).toBe(true)
+		expect(parameter.del(mockMeId)).toBe(1)
+	})
+
 	beforeEach(() => {
 		jest.clearAllMocks()
 		mockValidateSession = jest.fn()
@@ -85,6 +92,43 @@ describe('Identity Change Handling', () => {
 		it('should skip self-primary identity (LID match)', async () => {
 			const node = createIdentityChangeNode('mylid@lid')
 			const result = await handleIdentityChange(node, createContext())
+
+			expect(mockValidateSession).not.toHaveBeenCalled()
+			expect(result.action).toBe('skipped_self_primary')
+		})
+
+		it('should not treat a contact LID sharing digits with meId as self-primary', async () => {
+			mockMeId = '15551234567:1@s.whatsapp.net'
+			mockMeLid = '99999999999@lid'
+			mockValidateSession.mockResolvedValue({ exists: true })
+			mockAssertSessions.mockResolvedValue(true)
+
+			const node = createIdentityChangeNode('15551234567@lid')
+			const result = await handleIdentityChange(node, createContext())
+
+			expect(mockValidateSession).toHaveBeenCalledWith('15551234567@lid')
+			expect(mockAssertSessions).toHaveBeenCalledWith(['15551234567@lid'], true)
+			expect(result.action).toBe('session_refreshed')
+		})
+
+		it('should not treat a contact PN sharing digits with meLid as self-primary', async () => {
+			mockMeId = '15551234567:1@s.whatsapp.net'
+			mockMeLid = '99999999999:2@lid'
+			mockValidateSession.mockResolvedValue({ exists: true })
+			mockAssertSessions.mockResolvedValue(true)
+
+			const node = createIdentityChangeNode('99999999999@s.whatsapp.net')
+			const result = await handleIdentityChange(node, createContext())
+
+			expect(mockValidateSession).toHaveBeenCalledWith('99999999999@s.whatsapp.net')
+			expect(mockAssertSessions).toHaveBeenCalledWith(['99999999999@s.whatsapp.net'], true)
+			expect(result.action).toBe('session_refreshed')
+		})
+
+		it('should skip self-primary LID even when meId is undefined', async () => {
+			const ctx = { ...createContext(), meId: undefined }
+			const node = createIdentityChangeNode('mylid@lid')
+			const result = await handleIdentityChange(node, ctx)
 
 			expect(mockValidateSession).not.toHaveBeenCalled()
 			expect(result.action).toBe('skipped_self_primary')
@@ -248,6 +292,86 @@ describe('Identity Change Handling', () => {
 			})
 
 			expect(onBeforeSessionRefresh).not.toHaveBeenCalled()
+		})
+	})
+
+	describe('onIdentityChange callback', () => {
+		it('fires on online, offline, and no-existing-session primary identity changes', async () => {
+			const calls: Array<{ jid: string; lid?: string; offline: boolean }> = []
+			const onIdentityChange = jest.fn(async (jid: string, info: { lid?: string; offline: boolean }) => {
+				calls.push({ jid, ...info })
+			})
+
+			// online with existing session (before validateSession/assertSessions)
+			const order: string[] = []
+			mockValidateSession.mockImplementation(async () => {
+				order.push('validateSession')
+				return { exists: true }
+			})
+			mockAssertSessions.mockImplementation(async () => {
+				order.push('assertSessions')
+				return true
+			})
+			const onlineNode: BinaryNode = {
+				...createIdentityChangeNode('user1@s.whatsapp.net'),
+				attrs: { from: 'user1@s.whatsapp.net', lid: '1001@lid', type: 'encrypt' }
+			}
+			const r1 = await handleIdentityChange(onlineNode, {
+				...createContext(),
+				onIdentityChange: async (jid, info) => {
+					order.push('onIdentityChange')
+					await onIdentityChange(jid, info)
+				}
+			})
+			expect(r1.action).toBe('session_refreshed')
+			expect(order).toEqual(['onIdentityChange', 'validateSession', 'assertSessions'])
+
+			// no existing session
+			mockValidateSession.mockResolvedValue({ exists: false })
+			const r2 = await handleIdentityChange(createIdentityChangeNode('user2@s.whatsapp.net'), {
+				...createContext(),
+				onIdentityChange
+			})
+			expect(r2.action).toBe('skipped_no_session')
+
+			// offline notification
+			mockValidateSession.mockResolvedValue({ exists: true })
+			const r3 = await handleIdentityChange(createIdentityChangeNode('user3@s.whatsapp.net', '0'), {
+				...createContext(),
+				onIdentityChange
+			})
+			expect(r3.action).toBe('skipped_offline')
+
+			expect(calls).toEqual([
+				{ jid: 'user1@s.whatsapp.net', lid: '1001@lid', offline: false },
+				{ jid: 'user2@s.whatsapp.net', lid: undefined, offline: false },
+				{ jid: 'user3@s.whatsapp.net', lid: undefined, offline: true }
+			])
+		})
+
+		it('does not fire for companion devices, self-primary, or debounced duplicates', async () => {
+			const onIdentityChange = jest.fn<NonNullable<IdentityChangeContext['onIdentityChange']>>()
+			mockValidateSession.mockResolvedValue({ exists: false })
+
+			await handleIdentityChange(createIdentityChangeNode('user:2@s.whatsapp.net'), {
+				...createContext(),
+				onIdentityChange
+			})
+			await handleIdentityChange(createIdentityChangeNode(mockMeId), {
+				...createContext(),
+				onIdentityChange
+			})
+			await handleIdentityChange(createIdentityChangeNode('dup@s.whatsapp.net'), {
+				...createContext(),
+				onIdentityChange
+			})
+			await handleIdentityChange(createIdentityChangeNode('dup@s.whatsapp.net'), {
+				...createContext(),
+				onIdentityChange
+			})
+
+			expect(onIdentityChange).toHaveBeenCalledTimes(1)
+			expect(onIdentityChange).toHaveBeenCalledWith('dup@s.whatsapp.net', { lid: undefined, offline: false })
 		})
 	})
 })
